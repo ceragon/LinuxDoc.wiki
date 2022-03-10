@@ -168,5 +168,15 @@ static inline void do_raw_spin_lock_flags(raw_spinlock_t *lock, unsigned long *f
 		: "+Q" (inc), "+m" (lock->slock)
 		:
 		: "memory", "cc");
+    /**
+     * lock; xaddw 0x0100， lock->slock
+     * 1:
+     * cmpb 0x0100, 0x0100
+     * je 2f
+     * rep ; nop
+     * movb lock->slock, 0x0100
+     * jmp 1b
+     * 2:
+     */
 }
 ```
