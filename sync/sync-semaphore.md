@@ -39,6 +39,20 @@ struct spinlock {
 } spinlock_t;
 ```
 
+```c
+struct semaphore_waiter {
+	struct list_head list;
+	struct task_struct *task;
+	int up;
+};
+```
+
+```c
+struct task_struct {
+    void *stack;
+};
+```
+
 ## 初始化
 
 ```c
@@ -93,6 +107,142 @@ void down(struct semaphore *sem) {
 	spin_unlock_irqrestore(&sem->lock, flags);
 }
 ```
+
+### __down
+
+```c
+static noinline void __sched __down(struct semaphore *sem){
+    // TASK_UNINTERRUPTIBLE == 2，MAX_SCHEDULE_TIMEOUT == Long.MAX
+	__down_common(sem, TASK_UNINTERRUPTIBLE, MAX_SCHEDULE_TIMEOUT);
+}
+```
+
+```c
+static inline int __sched __down_common(struct semaphore *sem, long state, long timeout){
+//	struct task_struct *task = current;
+	struct task_struct *task = get_current();
+	struct semaphore_waiter waiter;
+    // new: waiter.list， head: sem->wait_list
+    // 将 new 加到 head 前面，所以 waiter.list -> next = sem->wait_list
+	list_add_tail(&waiter.list, &sem->wait_list);
+    // 由于 waiter 是 tail，所以当前 task 也被放到了 tail
+	waiter.task = task;
+    // 唤醒标记，默认没有唤醒
+	waiter.up = 0;
+
+	for (;;) {
+		if (signal_pending_state(state, task))
+			goto interrupted;
+		if (timeout <= 0)
+			goto timed_out;
+        // 设置进程为 TASK_UNINTERRUPTIBLE
+//		__set_task_state(task, state);
+        do { (task)->state = (state); } while (0)
+//		spin_unlock_irq(&sem->lock);
+        __raw_spin_unlock_irq(&sem->lock->rlock)
+        // 进程进入sleep状态，直到 timeout 或者被唤醒
+		timeout = schedule_timeout(timeout);
+        // 进程被唤醒了，那么就尝试加锁
+//		spin_lock_irq(&sem->lock);
+        _raw_spin_lock_irq(&sem->lock->rlock)
+        // 当有进程调用了 up，就会把 waiter_list 的头部进程唤醒，也就是 waiter.up = 1
+		if (waiter.up)
+			return 0;
+	}
+
+ timed_out:
+	list_del(&waiter.list);
+	return -ETIME;
+
+ interrupted:
+	list_del(&waiter.list);
+	return -EINTR;
+}
+```
+
+#### signal_pending_state
+
+```c
+static inline int signal_pending_state(long state, struct task_struct *p) {
+//	if (!(state & (TASK_INTERRUPTIBLE | TASK_WAKEKILL)))
+    if (!(state & (0b1 | 0b1000_0000)))
+		return 0;
+//	if (!signal_pending(p))
+    // TIF_SIGPENDING == 2
+    if (unlikely(test_ti_thread_flag(((struct thread_info *) (p)->stack), TIF_SIGPENDING)))
+		return 0;
+
+	return (state & TASK_INTERRUPTIBLE) || __fatal_signal_pending(p);
+}
+```
+
+#### schedule_timeout
+
+```c
+signed long __sched schedule_timeout(signed long timeout){
+    switch (timeout) {
+    	case MAX_SCHEDULE_TIMEOUT:
+            // 进程调度，时间片切换给其他进程,也可以理解是让进程 sleep
+            schedule();
+		    goto out;
+    }
+    out:
+	return timeout < 0 ? 0 : timeout;
+}
+```
+
+## up
+
+```c
+void up(struct semaphore *sem) {
+	unsigned long flags;
+//	spin_lock_irqsave(&sem->lock, flags);
+    do {
+        do {
+            ({
+                unsigned long __dummy;
+                typeof(flags) __dummy2;
+                (void) (&__dummy == &__dummy2);
+                1;
+            });
+            flags = _raw_spin_lock_irqsave(spinlock_check(&sem->lock));
+        } while (0);
+    } while (0)
+    // 是否有人在等待
+	if (likely(list_empty(&sem->wait_list)))
+		sem->count++;
+	else
+		__up(sem);
+	spin_unlock_irqrestore(&sem->lock, flags);
+}
+```
+
+### __up
+
+```c
+static noinline void __sched __up(struct semaphore *sem) {
+    // ptr: 元素的头部. type: 结构体. member: 结构体中的元素名称
+    // 获取 *sem 的第一个元素
+	struct semaphore_waiter *waiter = list_first_entry(&sem->wait_list,
+						struct semaphore_waiter, list);
+//	list_del(&waiter->list);
+    __list_del(&waiter->list->prev, &waiter->list->next); // prev,next
+//  next->prev = prev;
+//	prev->next = next;
+	&waiter->list->next = LIST_POISON1; // ((void *) 0x00100100 + (0xdead000000000000UL))
+	&waiter->list->prev = LIST_POISON2; // ((void *) 0x00200200 + (0xdead000000000000UL))
+    // 唤醒标记
+	waiter->up = 1;
+//	wake_up_process(waiter->task);
+    // TASK_ALL = (TASK_NORMAL | __TASK_STOPPED | __TASK_TRACED)
+    // 尝试把线程唤醒
+    try_to_wake_up(waiter->task, TASK_ALL, 0);
+}
+```
+
+## 通用方法
+
+### __raw_spin_lock_irqsave
 
 ```c
 static inline unsigned long __raw_spin_lock_irqsave(raw_spinlock_t *lock) {
