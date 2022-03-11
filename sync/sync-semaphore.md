@@ -286,8 +286,9 @@ static inline unsigned long arch_local_irq_save(void) {
 	 * it evaluates its effective address -- this is part of the
 	 * documented behavior of the "pop" instruction.
 	 */
+
 	asm volatile("# __raw_save_flags\n\t"
-		     "pushf ; pop %0"
+		     "pushf ; pop %0" // pushf: 将标记寄存器的值压栈，
 		     : "=rm" (flags)
 		     : /* no input */
 		     : "memory");
