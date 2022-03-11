@@ -88,7 +88,7 @@ static inline void sema_init(struct semaphore *sem, int val) {
 ```c
 void down(struct semaphore *sem) {
 	unsigned long flags;
-    //	spin_lock_irqsave(&sem->lock, flags);
+//	spin_lock_irqsave(&sem->lock, flags);
     do {
         do {
             ({
@@ -99,7 +99,7 @@ void down(struct semaphore *sem) {
             });
             flags = _raw_spin_lock_irqsave(spinlock_check(&sem->lock));
         } while (0);
-    } while (0)
+    } while (0);
 	if (likely(sem->count > 0))
 		sem->count--;
 	else
