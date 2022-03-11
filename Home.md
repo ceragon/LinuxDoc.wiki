@@ -4,4 +4,4 @@
 
 ## 线程同步
 
-- semaphore
+- [semaphore](sync-semaphore)
