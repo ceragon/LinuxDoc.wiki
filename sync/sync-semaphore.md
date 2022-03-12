@@ -191,6 +191,92 @@ signed long __sched schedule_timeout(signed long timeout){
 }
 ```
 
+#### __raw_spin_unlock_irq
+
+```c
+static inline void __raw_spin_unlock_irq(raw_spinlock_t *lock) {
+//	spin_release(&lock->dep_map, 1, _RET_IP_);
+    do {
+    } while (0)
+//	do_raw_spin_unlock(lock);
+//    arch_spin_unlock(&lock->raw_lock);
+//     __ticket_spin_unlock(lock);
+     asm volatile(UNLOCK_LOCK_PREFIX "incb %0"
+		     : "+m" (lock->slock)
+		     :
+		     : "memory", "cc");   
+//	__release(lock);
+    (void)0;
+    // 中断启用
+//	local_irq_enable();
+    do {
+      do {
+      } while (0);
+//      arch_local_irq_enable();
+//      native_irq_enable();
+        asm volatile("sti": : :"memory");
+    } while (0)
+        
+//	preempt_enable();
+    do {
+    } while (0)
+}
+```
+
+#### spin_lock_irq
+
+```c
+static inline void spin_lock_irq(spinlock_t *lock) {
+//	raw_spin_lock_irq(&lock->rlock);
+//    _raw_spin_lock_irq(lock)
+    __raw_spin_lock_irq(lock);
+}
+```
+
+```c
+static inline void __raw_spin_lock_irq(raw_spinlock_t *lock) {
+//	local_irq_disable();
+    do {
+//      arch_local_irq_disable();
+//      native_irq_disable();
+        // 关中断
+        asm volatile("cli": : :"memory");
+        do {
+        } while (0);
+    } while (0);
+//	preempt_disable();
+    do {
+    } while (0)
+        
+//	spin_acquire(&lock->dep_map, 0, 0, _RET_IP_);
+    do {
+    } while (0)    
+        
+//	LOCK_CONTENDED(lock, do_raw_spin_trylock, do_raw_spin_lock);
+//    do_raw_spin_lock(lock)
+//    __acquire(lock);
+    (void)0    
+//	arch_spin_lock(&lock->raw_lock);    
+//    __ticket_spin_lock(lock);
+    short inc = 0x0100;
+	asm volatile (
+		LOCK_PREFIX "xaddw %w0, %1\n"
+		"1:\t"
+		"cmpb %h0, %b0\n\t"
+		"je 2f\n\t"
+		"rep ; nop\n\t"
+		"movb %1, %b0\n\t"
+		/* don't need lfence here, because loads are in-order */
+		"jmp 1b\n"
+		"2:"
+		: "+Q" (inc), "+m" (lock->slock)
+		:
+		: "memory", "cc");
+}
+```
+
+#### 
+
 ## up
 
 ```c
@@ -299,26 +385,41 @@ static inline unsigned long arch_local_irq_save(void) {
 }
 ```
 
+![img.png](img.png)
+
 ```c
 static inline void do_raw_spin_lock_flags(raw_spinlock_t *lock, unsigned long *flags) __acquires(lock) {
 //	__acquire(lock);
     (void)0;
 //	arch_spin_lock_flags(&lock->raw_lock, *flags);
+//  arch_spin_lock(lock);
+//  __ticket_spin_lock(lock);
+    // 分为 01 | 00 两部分。前面表示队列的尾部，后面表示队列的头部
     short inc = 0x0100;
 	asm volatile (
 //		LOCK_PREFIX "xaddw %w0, %1\n"
-        "lock; xaddw %w0, %1\n"
+        // 1、temp = inc + lock->slock。2、inc = lock->slock，
+        // 3、lock->slock = temp. 
+        // 情况1：inc=0, lock=0x0100
+        // 情况2：inc=0x0100， lock=0x0200
+        "lock; xaddw %w0, %1\n" 
 		"1:\t"
-		"cmpb %h0, %b0\n\t"
-		"je 2f\n\t"
-		"rep ; nop\n\t"
-		"movb %1, %b0\n\t"
+        // 比较的单位是 byte(8位)，取 inc(short 总共16位) 所在寄存器的高 8 位，减去低 8 位
+        // 比较 inc 的高低位，并修改标志寄存器
+		"cmpb %h0, %b0\n\t" 
+        // 情况1：inc=0，满足条件跳转成功
+        // 情况2：inc=0x01_00，不满足条件，跳转失败
+		"je 2f\n\t"     // 如果高8位和低8位相等就跳转到 2f 的位置
+		"rep ; nop\n\t" // 空转
+        // 将 lock->slock 的值存到 inc 所在寄存器的低8位
+        // 
+		"movb %1, %b0\n\t" 
 		/* don't need lfence here, because loads are in-order */
 		"jmp 1b\n"
 		"2:"
-		: "+Q" (inc), "+m" (lock->slock)
+		: "+Q" (inc), "+m" (lock->slock) // +Q 使用 abcd 寄存器，且 + 表示既是输出也是输入。m 表示数据在内存中
 		:
-		: "memory", "cc");
+		: "memory", "cc");  // 内存会被修改，且立即写回内存
     /**
      * lock; xaddw 0x0100， lock->slock
      * 1:
@@ -331,3 +432,59 @@ static inline void do_raw_spin_lock_flags(raw_spinlock_t *lock, unsigned long *f
      */
 }
 ```
+
+### spin_unlock_irqrestore
+
+```c
+static inline void spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags){
+//	raw_spin_unlock_irqrestore(&lock->rlock, flags);
+    do {
+        ({
+            unsigned long __dummy;
+            typeof(flags) __dummy2;
+            (void)(&__dummy == &__dummy2);
+            1;
+        });
+        _raw_spin_unlock_irqrestore(&lock->rlock, flags);
+    } while (0)
+}
+```
+
+```c
+static inline void __raw_spin_unlock_irqrestore(raw_spinlock_t *lock, unsigned long flags){
+//	spin_release(&lock->dep_map, 1, _RET_IP_);
+    do {
+    } while (0)
+//	do_raw_spin_unlock(lock);
+    arch_spin_unlock(&lock->raw_lock);
+//	__release(lock);    
+    (void)0;
+	local_irq_restore(flags);
+	preempt_enable();
+}
+```
+
+```c
+static __always_inline void arch_spin_unlock(arch_spinlock_t *lock){
+//	__ticket_spin_unlock(lock);
+    asm volatile(UNLOCK_LOCK_PREFIX "incb %0"
+		     : "+m" (lock->slock)
+		     :
+		     : "memory", "cc");
+}
+```
+
+## 关于自旋锁的实现验证
+
+### 两个task
+
+| 顺序               | lock 高位 | lock 低位 | inc 高位 | inc 低位 |
+|------------------|---------|---------|--------|--------|
+| task1-lock       | 01      | 00      | 00     | 00     |
+| task2-lock       | 02      | 00      | 01     | 00     |
+| task1-unlock     | 02      | 01      |        |        |
+| task2-lock-retry | 02      | 01      | 01     | 01     |
+| task2-unlock     | 02      | 02      |        |        |
+
+
+
