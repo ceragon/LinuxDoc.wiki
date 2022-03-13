@@ -101,8 +101,10 @@ void down(struct semaphore *sem) {
         } while (0);
     } while (0);
 	if (likely(sem->count > 0))
+        // 信号量充足
 		sem->count--;
 	else
+        // 需要陷入等待中
 		__down(sem);
 	spin_unlock_irqrestore(&sem->lock, flags);
 }
@@ -139,6 +141,7 @@ static inline int __sched __down_common(struct semaphore *sem, long state, long 
 //		__set_task_state(task, state);
         do { (task)->state = (state); } while (0)
 //		spin_unlock_irq(&sem->lock);
+        // 释放自旋锁    
         __raw_spin_unlock_irq(&sem->lock->rlock)
         // 进程进入sleep状态，直到 timeout 或者被唤醒
 		timeout = schedule_timeout(timeout);
@@ -275,8 +278,6 @@ static inline void __raw_spin_lock_irq(raw_spinlock_t *lock) {
 }
 ```
 
-#### 
-
 ## up
 
 ```c
@@ -296,8 +297,10 @@ void up(struct semaphore *sem) {
     } while (0)
     // 是否有人在等待
 	if (likely(list_empty(&sem->wait_list)))
+        // 没有人等待
 		sem->count++;
 	else
+        // 需要唤醒第一个等待的人
 		__up(sem);
 	spin_unlock_irqrestore(&sem->lock, flags);
 }
@@ -412,24 +415,14 @@ static inline void do_raw_spin_lock_flags(raw_spinlock_t *lock, unsigned long *f
 		"je 2f\n\t"     // 如果高8位和低8位相等就跳转到 2f 的位置
 		"rep ; nop\n\t" // 空转
         // 将 lock->slock 的值存到 inc 所在寄存器的低8位
-        // 
+        // 将 lock->slock 的低位覆盖 inc 的低位
 		"movb %1, %b0\n\t" 
 		/* don't need lfence here, because loads are in-order */
 		"jmp 1b\n"
 		"2:"
 		: "+Q" (inc), "+m" (lock->slock) // +Q 使用 abcd 寄存器，且 + 表示既是输出也是输入。m 表示数据在内存中
 		:
-		: "memory", "cc");  // 内存会被修改，且立即写回内存
-    /**
-     * lock; xaddw 0x0100， lock->slock
-     * 1:
-     * cmpb 0x0100, 0x0100
-     * je 2f
-     * rep ; nop
-     * movb lock->slock, 0x0100
-     * jmp 1b
-     * 2:
-     */
+		: "memory", "cc");  // 内存会被修改，条件码寄存器也会被修改
 }
 ```
 
@@ -471,6 +464,13 @@ static __always_inline void arch_spin_unlock(arch_spinlock_t *lock){
 		     : "+m" (lock->slock)
 		     :
 		     : "memory", "cc");
+}
+```
+
+```c
+static inline void arch_local_irq_enable(void){
+//	native_irq_enable();
+	asm volatile("sti": : :"memory");
 }
 ```
 
