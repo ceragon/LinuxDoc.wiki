@@ -58,8 +58,114 @@ void __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *k
     while (0)
         
 	INIT_LIST_HEAD(&lock->wait_list);
-	mutex_clear_owner(lock);
+        
+//	mutex_clear_owner(lock);
+    lock->owner = NULL;
 
 	debug_mutex_init(lock, name, key);
+}
+```
+
+```c
+static inline void INIT_LIST_HEAD(struct list_head *list) {
+	list->next = list;
+	list->prev = list;
+}
+```
+
+## lock
+
+```c
+void __sched mutex_lock(struct mutex *lock) {
+    //	might_sleep();
+    do { _cond_resched(); } while (0);
+	/*
+	 * The locking fastpath is the 1->0 transition from
+	 * 'unlocked' into 'locked' state.
+	 */
+//	__mutex_fastpath_lock(&lock->count, __mutex_lock_slowpath);
+    do {
+        unsigned long dummy;
+        ({
+            atomic_t *__dummy;
+            typeof(&lock->count) __dummy2;
+            (void) (&__dummy == &__dummy2);
+            1;
+        });
+        ({
+            typeof(
+            void(*)
+            (atomic_t * ))__tmp = __mutex_lock_slowpath;
+            (void) __tmp;
+        });
+        asm volatile(".section .smp_locks,\"a\"\n" ".balign 4\n" ".long 671f - .\n" ".previous\n" "671:" "\n\t"
+                        "lock; "
+                        "decl (%%rdi)\n"
+                        "jns 1f     \n"
+                        "call " "__mutex_lock_slowpath" "\n"
+                        "1:"
+                        :"=D"(dummy)
+                        :"D"(&lock->count)
+                        :"rax", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11", "memory");
+    }while (0);
+    
+//	mutex_set_owner(lock);
+    lock->owner = current_thread_info();
+}
+```
+
+```c
+static __used noinline void __sched __mutex_lock_slowpath(atomic_t *lock_count){
+//	struct mutex *lock = container_of(lock_count, struct mutex, count);
+    struct mutex *lock = ({
+        const typeof(((struct mutex *) 0)->count) *__mptr = (lock_count);
+        (struct mutex *) ((char *) __mptr - ((size_t) &((struct mutex *) 0)->count));
+    });
+	__mutex_lock_common(lock, TASK_UNINTERRUPTIBLE, 0, _RET_IP_);
+}
+```
+
+## unlock
+
+```c
+void __sched mutex_unlock(struct mutex *lock) {
+	/*
+	 * The unlocking fastpath is the 0->1 transition from 'locked'
+	 * into 'unlocked' state:
+	 */
+#ifndef CONFIG_DEBUG_MUTEXES
+	/*
+	 * When debugging is enabled we must not clear the owner before time,
+	 * the slow path will always be taken, and that clears the owner field
+	 * after verifying that it was indeed current.
+	 */
+//	mutex_clear_owner(lock);
+    lock->owner = NULL;
+#endif
+//	__mutex_fastpath_unlock(&lock->count, __mutex_unlock_slowpath);
+    do {
+        unsigned long dummy;
+        ({
+            atomic_t *__dummy;
+            typeof(&lock->count) __dummy2;
+            (void) (&__dummy == &__dummy2);
+            1;
+        });
+        ({
+            typeof(
+            void(*)
+            (atomic_t * ))__tmp = __mutex_unlock_slowpath;
+            (void) __tmp;
+        });
+        asm volatile(".section .smp_locks,\"a\"\n" ".balign 4\n" ".long 671f - .\n" ".previous\n" "671:" "\n\t"
+                     "lock; "
+                     "incl (%%rdi)\n"
+                     "jg 1f\n"
+                     "call " "__mutex_unlock_slowpath" "\n"
+                     "1:"
+                     :"=D"(dummy)
+                     :"D"(&lock->count)
+                     :"rax", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11", "memory");
+    }while (0);
 }
 ```
