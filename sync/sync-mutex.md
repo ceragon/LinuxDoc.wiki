@@ -40,6 +40,22 @@ struct list_head {
 };
 ```
 
+```c
+struct thread_info {
+	struct task_struct	*task;		/* main task structure */
+	struct exec_domain	*exec_domain;	/* execution domain */
+	__u32			flags;		/* low level flags */
+	__u32			status;		/* thread synchronous flags */
+	__u32			cpu;		/* current CPU */
+	int			preempt_count;	/* 0 => preemptable,
+						   <0 => BUG */
+	mm_segment_t		addr_limit;
+	struct restart_block    restart_block;
+	void __user		*sysenter_return;
+    int			uaccess_err;
+};
+```
+
 ## 初始化
 
 ```c
@@ -122,6 +138,122 @@ static __used noinline void __sched __mutex_lock_slowpath(atomic_t *lock_count){
         (struct mutex *) ((char *) __mptr - ((size_t) &((struct mutex *) 0)->count));
     });
 	__mutex_lock_common(lock, TASK_UNINTERRUPTIBLE, 0, _RET_IP_);
+}
+```
+
+```c
+static inline int __sched __mutex_lock_common(struct mutex *lock, long state, unsigned int subclass,
+	       	unsigned long ip){
+    struct task_struct *task = get_current();
+	struct mutex_waiter waiter;
+	unsigned long flags;
+
+//	preempt_disable();
+//	mutex_acquire(&lock->dep_map, subclass, 0, ip);
+    // 
+    /**
+     * 乐观自旋锁
+     * 当我们发现没有挂起的等待者并且锁所有者当前在（不同的）CPU 上运行时，我们会尝试自旋获取。
+     * 理由是如果锁的所有者正在运行，它很可能很快就会释放锁。
+     * 由于这需要锁的拥有者，而且这个互斥锁实现不会在锁字段中原子地跟踪拥有者，我们需要非原子地跟踪它。
+     * 我们不能对 DEBUG_MUTEXES 执行此操作，因为它依赖于 wait_lock 来序列化所有内容。
+     */
+    for (;;) {
+		struct thread_info *owner;
+        // 判断是否获得了大内核锁
+        if (unlikely(current->lock_depth >= 0))
+			break;
+        owner = ACCESS_ONCE(lock->owner);
+		if (owner && !mutex_spin_on_owner(lock, owner))
+			break;
+
+		if (atomic_cmpxchg(&lock->count, 1, 0) == 1) {
+			lock_acquired(&lock->dep_map, ip);
+			mutex_set_owner(lock);
+			preempt_enable();
+			return 0;
+		}
+        
+        if (!owner && (need_resched() || rt_task(task)))
+			break;
+        
+        arch_mutex_cpu_relax();
+    }
+    
+    spin_lock_mutex(&lock->wait_lock, flags);
+    
+    list_add_tail(&waiter.list, &lock->wait_list);
+	waiter.task = task;
+    
+    if (atomic_xchg(&lock->count, -1) == 1)
+		goto done;
+    lock_contended(&lock->dep_map, ip);
+    
+    for (;;) {
+        if (atomic_xchg(&lock->count, -1) == 1)
+			break;
+        if (unlikely(signal_pending_state(state, task))) {
+			mutex_remove_waiter(lock, &waiter,
+					    task_thread_info(task));
+			mutex_release(&lock->dep_map, 1, ip);
+			spin_unlock_mutex(&lock->wait_lock, flags);
+
+			debug_mutex_free_waiter(&waiter);
+			preempt_enable();
+			return -EINTR;
+		}
+		__set_task_state(task, state);
+        spin_unlock_mutex(&lock->wait_lock, flags);
+		preempt_enable_no_resched();
+		schedule();
+		preempt_disable();
+		spin_lock_mutex(&lock->wait_lock, flags);
+    }
+done:
+	lock_acquired(&lock->dep_map, ip);
+	/* got the lock - rejoice! */
+	mutex_remove_waiter(lock, &waiter, current_thread_info());
+	mutex_set_owner(lock);
+
+	/* set it to 0 if there are no waiters left: */
+	if (likely(list_empty(&lock->wait_list)))
+		atomic_set(&lock->count, 0);
+
+	spin_unlock_mutex(&lock->wait_lock, flags);
+
+	debug_mutex_free_waiter(&waiter);
+	preempt_enable();
+
+	return 0;
+}
+```
+
+```c
+int mutex_spin_on_owner(struct mutex *lock, struct thread_info *owner) {
+    unsigned int cpu;
+	struct rq *rq;
+
+	if (!sched_feat(OWNER_SPIN))
+		return 0;
+    cpu = owner->cpu;
+    // cpu索引不能超过 cpu 上限
+    if (cpu >= nr_cpumask_bits)
+		return 0;
+    if (!cpu_online(cpu))
+		return 0;
+    rq = cpu_rq(cpu);
+    for (;;) {
+        if (lock->owner != owner) {
+            if (lock->owner)
+				return 0;
+			break;
+        }
+        if (task_thread_info(rq->curr) != owner || need_resched())
+			return 0;
+
+		arch_mutex_cpu_relax();
+    }
+    return 1;
 }
 ```
 
