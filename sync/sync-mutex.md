@@ -316,19 +316,11 @@ int mutex_spin_on_owner(struct mutex *lock, struct thread_info *owner) {
 
 ```c
 void __sched mutex_unlock(struct mutex *lock) {
-	/*
-	 * The unlocking fastpath is the 0->1 transition from 'locked'
-	 * into 'unlocked' state:
-	 */
-#ifndef CONFIG_DEBUG_MUTEXES
-	/*
-	 * When debugging is enabled we must not clear the owner before time,
-	 * the slow path will always be taken, and that clears the owner field
-	 * after verifying that it was indeed current.
-	 */
-//	mutex_clear_owner(lock);
+    // 解锁快速路径是从“锁定”状态到“解锁”状态的 0->1 转换：
+    // 启用调试后，我们不能在时间之前清除所有者，将始终采用慢速路径，
+    // 并且在验证所有者字段确实是当前字段后清除它。
+//  mutex_clear_owner(lock);
     lock->owner = NULL;
-#endif
 //	__mutex_fastpath_unlock(&lock->count, __mutex_unlock_slowpath);
     do {
         unsigned long dummy;
@@ -339,13 +331,15 @@ void __sched mutex_unlock(struct mutex *lock) {
             1;
         });
         ({
-            typeof(
+        typeof(
             void(*)
             (atomic_t * ))__tmp = __mutex_unlock_slowpath;
             (void) __tmp;
         });
         asm volatile(".section .smp_locks,\"a\"\n" ".balign 4\n" ".long 671f - .\n" ".previous\n" "671:" "\n\t"
+                     // 锁缓存行                                                                                     
                      "lock; "
+                     // 将 &lock->count 自增
                      "incl (%%rdi)\n"
                      "jg 1f\n"
                      "call " "__mutex_unlock_slowpath" "\n"
@@ -356,3 +350,38 @@ void __sched mutex_unlock(struct mutex *lock) {
     }while (0);
 }
 ```
+
+```c
+static __used noinline void __mutex_unlock_slowpath(atomic_t *lock_count) {
+//	__mutex_unlock_common_slowpath(lock_count, 1);
+//    struct mutex *lock = container_of(lock_count, struct mutex, count);
+    struct mutex *lock = ({
+        const typeof(((struct mutex *)0)->count) *__mptr = (lock_count);
+        (struct mutex *)((char *)__mptr - ((size_t) & ((struct mutex *)0)->count));
+    })
+    unsigned long flags;
+    // 自旋的方式获取 wait_lock
+    spin_lock_mutex(&lock->wait_lock, flags);
+//    mutex_release(&lock->dep_map, nested, _RET_IP_);
+//    debug_mutex_unlock(lock);
+    // 一些架构在快速路径失败的情况下保持解锁状态，而另一些架构则需要保持锁定状态。
+    // 在后一种情况下，我们必须在这里解锁
+    if (__mutex_slowpath_needs_to_unlock())
+        // 释放信号量
+        atomic_set(&lock->count, 1);
+    
+    if (!list_empty(&lock->wait_list)) { // 当前有等待者
+        // 获取排第一的等待者
+        struct mutex_waiter *waiter =
+            list_entry(lock->wait_list.next, struct mutex_waiter, list);
+
+//        debug_mutex_wake_waiter(lock, waiter);
+        // 唤醒等待的进程
+        wake_up_process(waiter->task);
+    }
+    // 释放等待锁
+    spin_unlock_mutex(&lock->wait_lock, flags);
+}
+```
+
+
