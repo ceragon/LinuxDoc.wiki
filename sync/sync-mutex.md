@@ -185,28 +185,40 @@ static inline int __sched __mutex_lock_common(struct mutex *lock, long state, un
 //      arch_mutex_cpu_relax();
         cpu_relax();
     }
-    
-    spin_lock_mutex(&lock->wait_lock, flags);
-    
+    // 到这一步，就要被迫进入等待队列了
+    // 自旋获取等待锁，因为只能有一个core 修改 lock->wait_list
+//  spin_lock_mutex(&lock->wait_lock, flags);
+    do {
+        spin_lock(&lock->wait_lock);
+        (void) (flags);
+    }
+    while (0)
+    // waiter就是自己，将自己添加到等待队列的队尾
     list_add_tail(&waiter.list, &lock->wait_list);
+    // task 就是当前进程
     waiter.task = task;
-    
-    if (atomic_xchg(&lock->count, -1) == 1)
+    // 将 -1 赋值给 &lock->count，返回 &lock->count 的原值
+    if (atomic_xchg(&lock->count, -1) == 1) // 应该是再尝试一次获取锁
         goto done;
-    lock_contended(&lock->dep_map, ip);
+    
+//  lock_contended(&lock->dep_map, ip);
     
     for (;;) {
+        // 让我们再次尝试获取锁 - 即使我们第一次到达这里（在未能获取锁后不久），
+        // 这也是必需的，以确保一旦解锁我们就会得到唤醒。 
+        // 稍后，如果我们休眠，这就是给我们锁的操作。 
+        // 我们将其 xchg 为 -1，这样当我们释放锁时，我们可以正确唤醒其他等候者： 
         if (atomic_xchg(&lock->count, -1) == 1)
             break;
         if (unlikely(signal_pending_state(state, task))) {
-			mutex_remove_waiter(lock, &waiter, task_thread_info(task));
-			mutex_release(&lock->dep_map, 1, ip);
-			spin_unlock_mutex(&lock->wait_lock, flags);
+            mutex_remove_waiter(lock, &waiter, task_thread_info(task));
+            mutex_release(&lock->dep_map, 1, ip);
+            spin_unlock_mutex(&lock->wait_lock, flags);
 
-			debug_mutex_free_waiter(&waiter);
-			preempt_enable();
-			return -EINTR;
-		}
+            debug_mutex_free_waiter(&waiter);
+            preempt_enable();
+            return -EINTR;
+        }
 		__set_task_state(task, state);
         spin_unlock_mutex(&lock->wait_lock, flags);
 		preempt_enable_no_resched();
