@@ -8,7 +8,7 @@ struct mutex {
 	atomic_t		count;
 	spinlock_t		wait_lock;
 	struct list_head	wait_list;
-//    struct thread_info	*owner;
+    struct thread_info	*owner;
 };
 ```
 
@@ -53,6 +53,12 @@ struct thread_info {
 	struct restart_block    restart_block;
 	void __user		*sysenter_return;
     int			uaccess_err;
+};
+```
+
+```c
+struct rq {
+    struct task_struct *curr, *idle, *stop;
 };
 ```
 
@@ -166,11 +172,13 @@ static inline int __sched __mutex_lock_common(struct mutex *lock, long state, un
         owner = ACCESS_ONCE(lock->owner);
 		if (owner && !mutex_spin_on_owner(lock, owner))
 			break;
-
-		if (atomic_cmpxchg(&lock->count, 1, 0) == 1) {
-			lock_acquired(&lock->dep_map, ip);
-			mutex_set_owner(lock);
-			preempt_enable();
+        // cmpxchg(&lock->count->counter, old, new)
+        // 作用是期望 counter 是 1，然后设置为。和信号量有点类似，只是信号量只有1.
+		if (atomic_cmpxchg(&lock->count, 1, 0) == 1) { // 能把信号量从 1 变为 0,说明 down 操作执行成功
+//			lock_acquired(&lock->dep_map, ip);
+//			mutex_set_owner(lock);
+            lock->owner = current_thread_info();
+//			preempt_enable();
 			return 0;
 		}
         
@@ -241,18 +249,32 @@ int mutex_spin_on_owner(struct mutex *lock, struct thread_info *owner) {
 		return 0;
     if (!cpu_online(cpu))
 		return 0;
+    // 获取 cpu 的 runqueues
     rq = cpu_rq(cpu);
     for (;;) {
-        if (lock->owner != owner) {
+        if (lock->owner != owner) { // 如果我不持有锁
+            // 其他人正在持有锁
             if (lock->owner)
 				return 0;
+            // 没有人在持有锁
 			break;
         }
+        // 现在锁的持有者是我，但是当前 cpu 的 rq 中 curr 不是我，而且需要重新安排，则自旋失败。
+        // 如果当前 cpu 的 rq 中 curr 是我，则再次自旋。
+        
+        // 条件1:我是否在 runqueues 中，且当前是我在执行
+        // 条件2：是否需要重新安排
+        // 总结：Is that owner really running on that cpu? 我是否真的运行在这个 cpu 上。
         if (task_thread_info(rq->curr) != owner || need_resched())
 			return 0;
 
-		arch_mutex_cpu_relax();
+//		arch_mutex_cpu_relax();
+        // cpu_relax()调用会降低CPU的能量消耗或者让位于超线程双处理器；
+        // #define cpu_relax()	asm volatile("rep; nop" ::: "memory");
+        cpu_relax(); 
+        
     }
+    // 没有人持有锁，自旋成功
     return 1;
 }
 ```
