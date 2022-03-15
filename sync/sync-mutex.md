@@ -5,23 +5,23 @@
 ```c
 struct mutex {
     /* 1: unlocked, 0: locked, negative: locked, possible waiters */
-	atomic_t		count;
-	spinlock_t		wait_lock;
-	struct list_head	wait_list;
+    atomic_t		count;
+    spinlock_t		wait_lock;
+    struct list_head	wait_list;
     struct thread_info	*owner;
 };
 ```
 
 ```c
 typedef struct {
-	int counter;
+    int counter;
 } atomic_t;
 ```
 
 ```c
 typedef struct spinlock {
     union {
-		struct raw_spinlock rlock;
+        struct raw_spinlock rlock;
     }
 } spinlock_t;
 
@@ -30,28 +30,28 @@ typedef struct raw_spinlock {
 } raw_spinlock_t;
 
 typedef struct arch_spinlock {
-	unsigned int slock;
+    unsigned int slock;
 } arch_spinlock_t;
 ```
 
 ```c
 struct list_head {
-	struct list_head *next, *prev;
+    struct list_head *next, *prev;
 };
 ```
 
 ```c
 struct thread_info {
-	struct task_struct	*task;		/* main task structure */
-	struct exec_domain	*exec_domain;	/* execution domain */
-	__u32			flags;		/* low level flags */
-	__u32			status;		/* thread synchronous flags */
-	__u32			cpu;		/* current CPU */
-	int			preempt_count;	/* 0 => preemptable,
-						   <0 => BUG */
-	mm_segment_t		addr_limit;
-	struct restart_block    restart_block;
-	void __user		*sysenter_return;
+    struct task_struct	*task;		/* main task structure */
+    struct exec_domain	*exec_domain;	/* execution domain */
+    __u32			flags;		/* low level flags */
+    __u32			status;		/* thread synchronous flags */
+    __u32			cpu;		/* current CPU */
+    int			preempt_count;	/* 0 => preemptable,
+                           <0 => BUG */
+    mm_segment_t		addr_limit;
+    struct restart_block    restart_block;
+    void __user		*sysenter_return;
     int			uaccess_err;
 };
 ```
@@ -67,8 +67,8 @@ struct rq {
 ```c
 void __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *key) {
     // 将 count 设为 1
-	atomic_set(&lock->count, 1);
-//	spin_lock_init(&lock->wait_lock);
+    atomic_set(&lock->count, 1);
+//  spin_lock_init(&lock->wait_lock);
     do {
         spinlock_check(&lock->wait_lock);
         do { 
@@ -79,19 +79,19 @@ void __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *k
     }
     while (0)
         
-	INIT_LIST_HEAD(&lock->wait_list);
+    INIT_LIST_HEAD(&lock->wait_list);
         
-//	mutex_clear_owner(lock);
+//  mutex_clear_owner(lock);
     lock->owner = NULL;
 
-	debug_mutex_init(lock, name, key);
+    debug_mutex_init(lock, name, key);
 }
 ```
 
 ```c
 static inline void INIT_LIST_HEAD(struct list_head *list) {
-	list->next = list;
-	list->prev = list;
+    list->next = list;
+    list->prev = list;
 }
 ```
 
@@ -99,13 +99,10 @@ static inline void INIT_LIST_HEAD(struct list_head *list) {
 
 ```c
 void __sched mutex_lock(struct mutex *lock) {
-    //	might_sleep();
+//  might_sleep();
     do { _cond_resched(); } while (0);
-	/*
-	 * The locking fastpath is the 1->0 transition from
-	 * 'unlocked' into 'locked' state.
-	 */
-//	__mutex_fastpath_lock(&lock->count, __mutex_lock_slowpath);
+    // 锁定快速路径是从“解锁”到“锁定”状态的 1->0 转换。
+//  __mutex_fastpath_lock(&lock->count, __mutex_lock_slowpath);
     do {
         unsigned long dummy;
         ({
@@ -131,19 +128,19 @@ void __sched mutex_lock(struct mutex *lock) {
                         :"rax", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11", "memory");
     }while (0);
     
-//	mutex_set_owner(lock);
+//  mutex_set_owner(lock);
     lock->owner = current_thread_info();
 }
 ```
 
 ```c
 static __used noinline void __sched __mutex_lock_slowpath(atomic_t *lock_count){
-//	struct mutex *lock = container_of(lock_count, struct mutex, count);
+//  struct mutex *lock = container_of(lock_count, struct mutex, count);
     struct mutex *lock = ({
         const typeof(((struct mutex *) 0)->count) *__mptr = (lock_count);
         (struct mutex *) ((char *) __mptr - ((size_t) &((struct mutex *) 0)->count));
     });
-	__mutex_lock_common(lock, TASK_UNINTERRUPTIBLE, 0, _RET_IP_);
+    __mutex_lock_common(lock, TASK_UNINTERRUPTIBLE, 0, _RET_IP_);
 }
 ```
 
@@ -151,58 +148,58 @@ static __used noinline void __sched __mutex_lock_slowpath(atomic_t *lock_count){
 static inline int __sched __mutex_lock_common(struct mutex *lock, long state, unsigned int subclass,
 	       	unsigned long ip){
     struct task_struct *task = get_current();
-	struct mutex_waiter waiter;
-	unsigned long flags;
+    struct mutex_waiter waiter;
+    unsigned long flags;
 
-//	preempt_disable();
-//	mutex_acquire(&lock->dep_map, subclass, 0, ip);
-    // 
-    /**
-     * 乐观自旋锁
-     * 当我们发现没有挂起的等待者并且锁所有者当前在（不同的）CPU 上运行时，我们会尝试自旋获取。
-     * 理由是如果锁的所有者正在运行，它很可能很快就会释放锁。
-     * 由于这需要锁的拥有者，而且这个互斥锁实现不会在锁字段中原子地跟踪拥有者，我们需要非原子地跟踪它。
-     * 我们不能对 DEBUG_MUTEXES 执行此操作，因为它依赖于 wait_lock 来序列化所有内容。
-     */
+//  preempt_disable();
+//  mutex_acquire(&lock->dep_map, subclass, 0, ip);
+    
+    // 乐观自旋锁
+    // 当我们发现没有挂起的等待者并且锁所有者当前在（不同的）CPU 上运行时，我们会尝试自旋获取。
+    // 理由是如果锁的所有者正在运行，它很可能很快就会释放锁。
+    // 由于这需要锁的拥有者，而且这个互斥锁实现不会在锁字段中原子地跟踪拥有者，我们需要非原子地跟踪它。
+    // 我们不能对 DEBUG_MUTEXES 执行此操作，因为它依赖于 wait_lock 来序列化所有内容。
     for (;;) {
-		struct thread_info *owner;
+        struct thread_info *owner;
         // 判断是否获得了大内核锁
         if (unlikely(current->lock_depth >= 0))
-			break;
+            break;
         owner = ACCESS_ONCE(lock->owner);
-		if (owner && !mutex_spin_on_owner(lock, owner))
-			break;
+        if (owner && !mutex_spin_on_owner(lock, owner))
+            break;
         // cmpxchg(&lock->count->counter, old, new)
         // 作用是期望 counter 是 1，然后设置为。和信号量有点类似，只是信号量只有1.
-		if (atomic_cmpxchg(&lock->count, 1, 0) == 1) { // 能把信号量从 1 变为 0,说明 down 操作执行成功
-//			lock_acquired(&lock->dep_map, ip);
-//			mutex_set_owner(lock);
+        if (atomic_cmpxchg(&lock->count, 1, 0) == 1) { // 能把信号量从 1 变为 0,说明 down 操作执行成功
+//          lock_acquired(&lock->dep_map, ip);
+//          mutex_set_owner(lock);
+            // lock 成功
             lock->owner = current_thread_info();
-//			preempt_enable();
-			return 0;
-		}
-        
+//          preempt_enable();
+            return 0;
+        }
+        // 当没有所有者时，我们可能会在所有者获取锁和设置所有者字段之间进行抢占。 
+        // 如果我们是一个 RT 任务将 live-lock，因为我们不会让所有者完成。 
         if (!owner && (need_resched() || rt_task(task)))
-			break;
+            break;
         
-        arch_mutex_cpu_relax();
+//      arch_mutex_cpu_relax();
+        cpu_relax();
     }
     
     spin_lock_mutex(&lock->wait_lock, flags);
     
     list_add_tail(&waiter.list, &lock->wait_list);
-	waiter.task = task;
+    waiter.task = task;
     
     if (atomic_xchg(&lock->count, -1) == 1)
-		goto done;
+        goto done;
     lock_contended(&lock->dep_map, ip);
     
     for (;;) {
         if (atomic_xchg(&lock->count, -1) == 1)
-			break;
+            break;
         if (unlikely(signal_pending_state(state, task))) {
-			mutex_remove_waiter(lock, &waiter,
-					    task_thread_info(task));
+			mutex_remove_waiter(lock, &waiter, task_thread_info(task));
 			mutex_release(&lock->dep_map, 1, ip);
 			spin_unlock_mutex(&lock->wait_lock, flags);
 
