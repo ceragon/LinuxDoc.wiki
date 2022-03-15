@@ -211,37 +211,61 @@ static inline int __sched __mutex_lock_common(struct mutex *lock, long state, un
         if (atomic_xchg(&lock->count, -1) == 1)
             break;
         if (unlikely(signal_pending_state(state, task))) {
+            // 感觉像是收到了一个信号，当前进程被迫关闭了，所以需要从等待队列移除
+            // 从等待队列移除
             mutex_remove_waiter(lock, &waiter, task_thread_info(task));
-            mutex_release(&lock->dep_map, 1, ip);
-            spin_unlock_mutex(&lock->wait_lock, flags);
+//          mutex_release(&lock->dep_map, 1, ip);
+//            spin_unlock_mutex(&lock->wait_lock, flags);
+            do {
+                // 释放持有的 wait_lock
+                spin_unlock(&lock->wait_lock);
+                (void) (flags);
+            }
+            while (0);
 
-            debug_mutex_free_waiter(&waiter);
-            preempt_enable();
+//          debug_mutex_free_waiter(&waiter);
+//          preempt_enable();
+            // 中断系统调用    
             return -EINTR;
         }
-		__set_task_state(task, state);
-        spin_unlock_mutex(&lock->wait_lock, flags);
-		preempt_enable_no_resched();
-		schedule();
-		preempt_disable();
-		spin_lock_mutex(&lock->wait_lock, flags);
+        // 修改任务的状态为 TASK_UNINTERRUPTIBLE
+//		__set_task_state(task, state);
+        do { (task)->state = (state); } while (0);
+        
+        // 不要持有这个锁，去 sleep
+//      spin_unlock_mutex(&lock->wait_lock, flags);
+        do {
+            // 释放持有的 wait_lock
+            spin_unlock(&lock->wait_lock);
+            (void) (flags);
+        }
+        while (0);
+        
+//      preempt_enable_no_resched();
+        // 把 cpu 的使用权交出去
+        schedule();
+//      preempt_disable();
+        // 既然被唤醒了，那么再尝试一次。尝试前先强占 wait_lock 
+        spin_lock_mutex(&lock->wait_lock, flags);
     }
 done:
-	lock_acquired(&lock->dep_map, ip);
-	/* got the lock - rejoice! */
-	mutex_remove_waiter(lock, &waiter, current_thread_info());
-	mutex_set_owner(lock);
+//  lock_acquired(&lock->dep_map, ip);
+    // 取到了锁，此时还占有着 wait_lock。所以可以直接把自己从队列中删除
+    mutex_remove_waiter(lock, &waiter, current_thread_info());
+    // 设置自己为锁的持有者
+    mutex_set_owner(lock);
 
-	/* set it to 0 if there are no waiters left: */
-	if (likely(list_empty(&lock->wait_list)))
-		atomic_set(&lock->count, 0);
+    // 如果当前没有等待者了，就把信号量置为0
+    if (likely(list_empty(&lock->wait_list)))
+        atomic_set(&lock->count, 0);
+    
+    // 释放 wait_lock
+    spin_unlock_mutex(&lock->wait_lock, flags);
 
-	spin_unlock_mutex(&lock->wait_lock, flags);
+//    debug_mutex_free_waiter(&waiter);
+//    preempt_enable();
 
-	debug_mutex_free_waiter(&waiter);
-	preempt_enable();
-
-	return 0;
+    return 0;
 }
 ```
 
@@ -277,7 +301,7 @@ int mutex_spin_on_owner(struct mutex *lock, struct thread_info *owner) {
         if (task_thread_info(rq->curr) != owner || need_resched())
 			return 0;
 
-//		arch_mutex_cpu_relax();
+//      arch_mutex_cpu_relax();
         // cpu_relax()调用会降低CPU的能量消耗或者让位于超线程双处理器；
         // #define cpu_relax()	asm volatile("rep; nop" ::: "memory");
         cpu_relax(); 
