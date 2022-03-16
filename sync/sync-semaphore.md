@@ -386,7 +386,7 @@ static inline unsigned long arch_local_irq_save(void) {
 }
 ```
 
-![img.png](img.png)
+
 
 ```c
 static inline void do_raw_spin_lock_flags(raw_spinlock_t *lock, unsigned long *flags) __acquires(lock) {
