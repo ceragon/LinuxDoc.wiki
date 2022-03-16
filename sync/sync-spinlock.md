@@ -104,22 +104,17 @@ typedef struct {
 
 ```c
 typedef struct {
-    
+	unsigned int lock;
 } arch_rwlock_t;
 ```
 
 ### read lock
 
 ```c
-void __lockfunc _raw_read_lock(rwlock_t *lock) {
-//	__raw_read_lock(lock);
-//    preempt_disable();
-//    rwlock_acquire_read(&lock->dep_map, 0, 0, _RET_IP_);
-    
-//    LOCK_CONTENDED(lock, do_raw_read_trylock, do_raw_read_lock);
-//    do_raw_read_lock(rwlock);
-    arch_read_lock(&(lock)->raw_lock);
-}
+# define do_raw_read_lock(rwlock)	do { \
+    __acquire(lock);                   \
+    arch_read_lock(&(rwlock)->raw_lock); \
+} while (0)
 ```
 
 ```c
@@ -151,4 +146,75 @@ ENTRY(__read_lock_failed)
 	ret
 	CFI_ENDPROC
 END(__read_lock_failed)
+```
+
+### read unlock
+
+```c
+# define do_raw_read_unlock(rwlock)	do { \
+    arch_read_unlock(&(rwlock)->raw_lock); \
+    __release(lock);                     \
+} while (0)
+```
+
+```c
+static inline void arch_read_unlock(arch_rwlock_t *rw) {
+	asm volatile(LOCK_PREFIX "incl %0" :"+m" (rw->lock) : : "memory");
+}
+```
+
+### write lock
+
+```c
+# define do_raw_write_lock(rwlock)	do { \
+    __acquire(lock);                    \
+    arch_write_lock(&(rwlock)->raw_lock); \
+} while (0)
+```
+
+```c
+static inline void arch_write_lock(arch_rwlock_t *rw) {
+	asm volatile(LOCK_PREFIX " subl %1,(%0)\n\t"
+		     "jz 1f\n"
+		     "call __write_lock_failed\n\t"
+		     "1:\n"
+		     :
+             :LOCK_PTR_REG (rw), "i" (RW_LOCK_BIAS) 
+             : "memory");
+}
+```
+
+```c
+ENTRY(__write_lock_failed)
+	CFI_STARTPROC
+	LOCK_PREFIX
+	addl $RW_LOCK_BIAS,(%rdi)
+1:	rep
+	nop
+	cmpl $RW_LOCK_BIAS,(%rdi)
+	jne 1b
+	LOCK_PREFIX
+	subl $RW_LOCK_BIAS,(%rdi)
+	jnz  __write_lock_failed
+	ret
+	CFI_ENDPROC
+END(__write_lock_failed)
+```
+
+### write unlock
+
+```c
+# define do_raw_write_unlock(rwlock)	do { \
+    arch_write_unlock(&(rwlock)->raw_lock); \
+    __release(lock);                      \
+} while (0)
+```
+
+```c
+static inline void arch_write_unlock(arch_rwlock_t *rw) {
+	asm volatile(LOCK_PREFIX "addl %1, %0"
+		     : "+m" (rw->lock) 
+             : "i" (RW_LOCK_BIAS) 
+             : "memory");
+}
 ```
