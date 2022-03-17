@@ -34,12 +34,16 @@ void __init_rwsem(struct rw_semaphore *sem, const char *name, struct lock_class_
 
 ```c
 static inline void INIT_LIST_HEAD(struct list_head *list) {
-	list->next = list;
-	list->prev = list;
+    list->next = list;
+    list->prev = list;
 }
 ```
 
 ## read lock
+
+和 semaphore 相比，这里的加锁是信号量 +1，解锁是信号量 -1
+- 如果 +1 后是负数，说明加之前 count < -1
+- 如果 +1 后是正数，说明加之前 count >= -1
 
 ```c
 void __sched down_read(struct rw_semaphore *sem) {
@@ -88,14 +92,16 @@ ENDPROC(call_rwsem_down_read_failed)
 
 ```c
 struct rw_semaphore __sched *rwsem_down_read_failed(struct rw_semaphore *sem) {
-	return rwsem_down_failed_common(sem, RWSEM_WAITING_FOR_READ,
+    return rwsem_down_failed_common(sem, RWSEM_WAITING_FOR_READ,
 					-RWSEM_ACTIVE_READ_BIAS);
 }
 ```
 
-
-
 ## read unlock
+
+- 如果 -1 后是负数，说明减之前 count <= 0
+- 如果 -1 后是正数，说明减之前 count > 0 
+
 
 ```c
 void up_read(struct rw_semaphore *sem) {
@@ -103,21 +109,31 @@ void up_read(struct rw_semaphore *sem) {
 //	__up_read(sem);
     long tmp;
 	asm volatile("# beginning __up_read\n\t"
-		     LOCK_PREFIX 
-             // tmp = sem->count， sem->count 不变
-             "  xadd      %1,(%2)\n\t"
-		     /* subtracts 1, returns the old value */
-		     "  jns        1f\n\t"  // 正值则跳转到 1 处
-		     "  call call_rwsem_wake\n" /* expects old value in %edx */
-		     "1:\n"
-		     "# ending __up_read\n"
-		     : "+m" (sem->count), "=d" (tmp)
-		     : "a" (sem), "1" (-RWSEM_ACTIVE_READ_BIAS)
-		     : "memory", "cc");
+                LOCK_PREFIX 
+                // %1 = -RWSEM_ACTIVE_READ_BIAS,%2 = sem->count
+                // -RWSEM_ACTIVE_READ_BIAS == -1
+                "  xadd      %1,(%2)\n\t"
+                /* subtracts 1, returns the old value */
+                "  jns        1f\n\t"  // 正值则跳转到 1 处，说明当前没有人在等待 read lock
+                "  call call_rwsem_wake\n" /* expects old value in %edx */
+                "1:\n"
+                "# ending __up_read\n"
+                : "+m" (sem->count), "=d" (tmp)
+                : "a" (sem), "1" (-RWSEM_ACTIVE_READ_BIAS)
+                : "memory", "cc");
 }
 ```
 
+### 例子测试
 
+假设两个 read 任务，因为 r 与 r 不互斥，所以加锁和解锁都能成功
+
+| 任务序列     | count 值变化 | 结果     |
+|----------|-----------|--------|
+| A read   | 1         | 正数，成功  |
+| B read   | 2         | 正数，成功  |
+| A over   | 1         | 正数，成功  |
+| A over   | 0         | 正数，成功  |
 
 ## write lock
 
@@ -131,12 +147,13 @@ void __sched down_write(struct rw_semaphore *sem) {
 //    __down_write(sem)    
 //    __down_write_nested(sem, 0);
     long tmp;
-	asm volatile("# beginning down_write\n\t"
+    asm volatile("# beginning down_write\n\t"
+                // %1 = RWSEM_ACTIVE_WRITE_BIAS ， %2 = sem -> count
 		     LOCK_PREFIX "  xadd      %1,(%2)\n\t"
 		     /* adds 0xffff0001, returns the old value */
-		     "  test      %1,%1\n\t"
+		     "  test      %1,%1\n\t" // 两个数做逻辑与运算
 		     /* was the count 0 before? */
-		     "  jz        1f\n"
+		     "  jz        1f\n"  // 旧值为0，跳转到1
 		     "  call call_rwsem_down_write_failed\n"
 		     "1:\n"
 		     "# ending down_write"
@@ -175,10 +192,11 @@ void up_write(struct rw_semaphore *sem) {
 
 //	__up_write(sem);
     long tmp;
-	asm volatile("# beginning __up_write\n\t"
+    asm volatile("# beginning __up_write\n\t"
+                // %1 = -RWSEM_ACTIVE_WRITE_BIAS，%2 = sem -> count
 		     LOCK_PREFIX "  xadd      %1,(%2)\n\t"
 		     /* subtracts 0xffff0001, returns the old value */
-		     "  jns        1f\n\t"
+		     "  jns        1f\n\t"      // 正数跳转到1
 		     "  call call_rwsem_wake\n" /* expects old value in %edx */
 		     "1:\n\t"
 		     "# ending __up_write\n"
@@ -187,6 +205,18 @@ void up_write(struct rw_semaphore *sem) {
 		     : "memory", "cc");
 }
 ```
+
+### 例子测试
+
+假设两个 write 任务，因为 w 与 w 互斥
+
+| 任务序列    | count 值变化   | 结果        |
+|---------|-------------|-----------|
+| A write | 0xFFFF0001  | 旧值为0，成功   |
+| B write | 0x1FFFE0002 | 旧值不为0，失败  |
+| A over  | 0xFFFF0001  | 正数，成功     |
+| A over  | 0           | 正数，成功     |
+
 
 ## 通用部分
 
