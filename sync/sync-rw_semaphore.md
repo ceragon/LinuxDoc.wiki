@@ -49,16 +49,16 @@ void __sched down_read(struct rw_semaphore *sem) {
 //	LOCK_CONTENDED(sem, __down_read_trylock, __down_read);
 //    __down_read(sem)
     asm volatile("# beginning down_read\n\t"
-//		     LOCK_PREFIX _ASM_INC "(%1)\n\t"
-                "lock;" "incq (%1) \n\t" // sem->count + 1
-		     /* adds 0x00000001 */
-		     "  jns        1f\n" // 符号位为0跳转
-		     "  call call_rwsem_down_read_failed\n"
-		     "1:\n\t"
-		     "# ending down_read\n\t"
-		     : "+m" (sem->count)
-		     : "a" (sem)
-		     : "memory", "cc");
+//              LOCK_PREFIX _ASM_INC "(%1)\n\t"
+                "lock;" "incq (%1) \n\t" // 等同于 sem->count = sem->count + 1
+                /* adds 0x00000001 */
+                "  jns        1f\n" // sem->count >= 0 跳转 1 的位置
+                "  call call_rwsem_down_read_failed\n" // 函数调用
+                "1:\n\t"
+                "# ending down_read\n\t"
+                : "+m" (sem->count)     // 告诉汇编器结果会输出到内存的这个位置。m 表示内存，+ 表示内存既是输入也是输出
+                : "a" (sem)         // 将 *sem 保存到 a 寄存器中，也就是 rax寄存器中
+                : "memory", "cc");  // 本汇编修改了内存 和 标志寄存器
 }
 ```
 
