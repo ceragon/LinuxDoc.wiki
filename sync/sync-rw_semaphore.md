@@ -93,77 +93,7 @@ struct rw_semaphore __sched *rwsem_down_read_failed(struct rw_semaphore *sem) {
 }
 ```
 
-```c
-static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphore *sem,
-			 unsigned int flags, signed long adjustment) {
-    struct rwsem_waiter waiter;
-    // 当前任务或进程
-	struct task_struct *tsk = current;
-	signed long count;
-    // 设置当前任务不可打断
-	set_task_state(tsk, TASK_UNINTERRUPTIBLE);
-    
-//    spin_lock_irq(&sem->wait_lock);
-//    raw_spin_lock_irq(&lock->rlock);
-//    _raw_spin_lock_irq(lock);
-    // 获取 wait_lock 自旋锁
-    __raw_spin_lock_irq(lock);
-    
-	waiter.task = tsk;
-	waiter.flags = flags;
-//	get_task_struct(tsk);
-    // 原子的将 usage + 1
-    atomic_inc(&(tsk)->usage);
 
-	if (list_empty(&sem->wait_list)) // 等待队列不为空
-        // adjustment = -0x00000001L
-        // -0x00000001L + (-0xffffffffL - 1)
-        // -0x00000001L - 0xffffffffL - 1
-        // - (0x00000001L + 0xffffffffL + 1)
-        // - 0x100000001L  
-		adjustment += RWSEM_WAITING_BIAS;
-    // 将当前任务加到等待队列的队尾
-	list_add_tail(&waiter.list, &sem->wait_list);
-    
-//    count = rwsem_atomic_update(adjustment, sem);
-    long tmp = adjustment;
-	asm volatile(LOCK_PREFIX 
-                "xadd %0,%1" // tmp = sem->count; sem->count += tmp 
-                : "+r" (tmp), "+m" (sem->count)
-                :
-                : "memory");
-	count = tmp + adjustment;
-    
-    // 如果没有活动锁，唤醒前面排队的进程。
-    // 或者，如果我们从失败的 down_write() 调用，
-    //      已经有线程在我们之前排队并且没有活动的写入者，那么锁必须是读拥有的；
-    // 所以我们尝试唤醒任何排在我们前面的读锁。
-    if (count == RWSEM_WAITING_BIAS)
-		sem = __rwsem_do_wake(sem, RWSEM_WAKE_NO_ACTIVE);
-	else if (count > RWSEM_WAITING_BIAS &&
-		 adjustment == -RWSEM_ACTIVE_WRITE_BIAS)
-		sem = __rwsem_do_wake(sem, RWSEM_WAKE_READ_OWNED);
-
-//	spin_unlock_irq(&sem->wait_lock);
-//    raw_spin_unlock_irq(&lock->rlock);
-    // 释放 wait_lock
-    __raw_spin_unlock_irq(&lock->rlock)
-
-	for (;;) {
-        // 没有看懂
-		if (!waiter.task)
-			break;
-        // 移交 cpu 控制权
-		schedule();
-        // 获得时间片
-		set_task_state(tsk, TASK_UNINTERRUPTIBLE);
-	}
-    // 任务状态改为运行中
-	tsk->state = TASK_RUNNING;
-
-	return sem;
-}
-```
 
 ## read unlock
 
@@ -187,22 +117,75 @@ void up_read(struct rw_semaphore *sem) {
 }
 ```
 
+
+
+## write lock
+
+```c
+void __sched down_write(struct rw_semaphore *sem) {
+    // 目前只知道是判断是否要进入睡眠
+	might_sleep();
+//	rwsem_acquire(&sem->dep_map, 0, 0, _RET_IP_);
+
+//	LOCK_CONTENDED(sem, __down_write_trylock, __down_write);
+//    __down_write(sem)    
+//    __down_write_nested(sem, 0);
+    long tmp;
+	asm volatile("# beginning down_write\n\t"
+		     LOCK_PREFIX "  xadd      %1,(%2)\n\t"
+		     /* adds 0xffff0001, returns the old value */
+		     "  test      %1,%1\n\t"
+		     /* was the count 0 before? */
+		     "  jz        1f\n"
+		     "  call call_rwsem_down_write_failed\n"
+		     "1:\n"
+		     "# ending down_write"
+		     : "+m" (sem->count), "=d" (tmp)
+		     : "a" (sem), "1" (RWSEM_ACTIVE_WRITE_BIAS)
+		     : "memory", "cc");
+}
+```
+
 ```asm
-ENTRY(call_rwsem_wake)
+ENTRY(call_rwsem_down_write_failed)
 	CFI_STARTPROC
-	// tmp 的值 -1
-	decl %edx	/* do nothing if still outstanding active readers */
-	// 结果不是0 就跳转到 1
-	jnz 1f
-	// 保存被调用者寄存器
 	save_common_regs
-	// rax 复制到 rdi
 	movq %rax,%rdi
-	call rwsem_wake
+	call rwsem_down_write_failed
 	restore_common_regs
-1:	ret
+	ret
 	CFI_ENDPROC
-ENDPROC(call_rwsem_wake)
+ENDPROC(call_rwsem_down_write_failed)
+```
+
+### rwsem_down_write_failed
+
+```c
+struct rw_semaphore __sched *rwsem_down_write_failed(struct rw_semaphore *sem) {
+	return rwsem_down_failed_common(sem, RWSEM_WAITING_FOR_WRITE,
+					-RWSEM_ACTIVE_WRITE_BIAS);
+}
+```
+
+## write unlock
+
+```c
+void up_write(struct rw_semaphore *sem) {
+//	rwsem_release(&sem->dep_map, 1, _RET_IP_);
+
+//	__up_write(sem);
+    long tmp;
+	asm volatile("# beginning __up_write\n\t"
+		     LOCK_PREFIX "  xadd      %1,(%2)\n\t"
+		     /* subtracts 0xffff0001, returns the old value */
+		     "  jns        1f\n\t"
+		     "  call call_rwsem_wake\n" /* expects old value in %edx */
+		     "1:\n\t"
+		     "# ending __up_write\n"
+		     : "+m" (sem->count), "=d" (tmp)
+		     : "a" (sem), "1" (-RWSEM_ACTIVE_WRITE_BIAS)
+		     : "memory", "cc");
+}
 ```
 
 ## 通用部分
@@ -233,6 +216,9 @@ static inline void __raw_spin_unlock_irq(raw_spinlock_t *lock) {
 ```
 
 ### __rwsem_do_wake
+
+
+
 
 当现在可以运行的进程被阻塞时处理锁释放
 
@@ -326,7 +312,25 @@ undo_write:
 }
 ```
 
-## rwsem_wake
+## call_rwsem_wake
+
+```asm
+ENTRY(call_rwsem_wake)
+	CFI_STARTPROC
+	// tmp 的值 -1
+	decl %edx	/* do nothing if still outstanding active readers */
+	// 结果不是0 就跳转到 1
+	jnz 1f
+	// 保存被调用者寄存器
+	save_common_regs
+	// rax 复制到 rdi
+	movq %rax,%rdi
+	call rwsem_wake
+	restore_common_regs
+1:	ret
+	CFI_ENDPROC
+ENDPROC(call_rwsem_wake)
+```
 
 ```c
 struct rw_semaphore *rwsem_wake(struct rw_semaphore *sem) {
@@ -340,6 +344,80 @@ struct rw_semaphore *rwsem_wake(struct rw_semaphore *sem) {
 		sem = __rwsem_do_wake(sem, RWSEM_WAKE_ANY);
     // 开中断，并释放 wait_lock
 	spin_unlock_irqrestore(&sem->wait_lock, flags);
+	return sem;
+}
+```
+
+## rwsem_down_failed_common
+
+```c
+static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphore *sem,
+			 unsigned int flags, signed long adjustment) {
+    struct rwsem_waiter waiter;
+    // 当前任务或进程
+	struct task_struct *tsk = current;
+	signed long count;
+    // 设置当前任务不可打断
+	set_task_state(tsk, TASK_UNINTERRUPTIBLE);
+    
+//    spin_lock_irq(&sem->wait_lock);
+//    raw_spin_lock_irq(&lock->rlock);
+//    _raw_spin_lock_irq(lock);
+    // 获取 wait_lock 自旋锁
+    __raw_spin_lock_irq(lock);
+    
+	waiter.task = tsk;
+	waiter.flags = flags;
+//	get_task_struct(tsk);
+    // 原子的将 usage + 1
+    atomic_inc(&(tsk)->usage);
+
+	if (list_empty(&sem->wait_list)) // 等待队列不为空
+        // adjustment = -0x00000001L
+        // -0x00000001L + (-0xffffffffL - 1)
+        // -0x00000001L - 0xffffffffL - 1
+        // - (0x00000001L + 0xffffffffL + 1)
+        // - 0x100000001L  
+		adjustment += RWSEM_WAITING_BIAS;
+    // 将当前任务加到等待队列的队尾
+	list_add_tail(&waiter.list, &sem->wait_list);
+    
+//    count = rwsem_atomic_update(adjustment, sem);
+    long tmp = adjustment;
+	asm volatile(LOCK_PREFIX 
+                "xadd %0,%1" // tmp = sem->count; sem->count += tmp 
+                : "+r" (tmp), "+m" (sem->count)
+                :
+                : "memory");
+	count = tmp + adjustment;
+    
+    // 如果没有活动锁，唤醒前面排队的进程。
+    // 或者，如果我们从失败的 down_write() 调用，
+    //      已经有线程在我们之前排队并且没有活动的写入者，那么锁必须是读拥有的；
+    // 所以我们尝试唤醒任何排在我们前面的读锁。
+    if (count == RWSEM_WAITING_BIAS)
+		sem = __rwsem_do_wake(sem, RWSEM_WAKE_NO_ACTIVE);
+	else if (count > RWSEM_WAITING_BIAS &&
+		 adjustment == -RWSEM_ACTIVE_WRITE_BIAS)
+		sem = __rwsem_do_wake(sem, RWSEM_WAKE_READ_OWNED);
+
+//	spin_unlock_irq(&sem->wait_lock);
+//    raw_spin_unlock_irq(&lock->rlock);
+    // 释放 wait_lock
+    __raw_spin_unlock_irq(&lock->rlock)
+
+	for (;;) {
+        // 没有看懂
+		if (!waiter.task)
+			break;
+        // 移交 cpu 控制权
+		schedule();
+        // 获得时间片
+		set_task_state(tsk, TASK_UNINTERRUPTIBLE);
+	}
+    // 任务状态改为运行中
+	tsk->state = TASK_RUNNING;
+
 	return sem;
 }
 ```
