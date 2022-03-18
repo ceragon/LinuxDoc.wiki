@@ -42,6 +42,7 @@ static inline void INIT_LIST_HEAD(struct list_head *list) {
 ## read lock
 
 和 semaphore 相比，这里的加锁是信号量 +1，解锁是信号量 -1
+
 - 如果 +1 后是负数，说明加之前 count < -1
 - 如果 +1 后是正数，说明加之前 count >= -1
 
@@ -100,8 +101,7 @@ struct rw_semaphore __sched *rwsem_down_read_failed(struct rw_semaphore *sem) {
 ## read unlock
 
 - 如果 -1 后是负数，说明减之前 count <= 0
-- 如果 -1 后是正数，说明减之前 count > 0 
-
+- 如果 -1 后是正数，说明减之前 count > 0
 
 ```c
 void up_read(struct rw_semaphore *sem) {
@@ -167,7 +167,7 @@ void __sched down_write(struct rw_semaphore *sem) {
 ENTRY(call_rwsem_down_write_failed)
 	CFI_STARTPROC
 	save_common_regs
-	movq %rax,%rdi
+	movq %rax,%rdi  // *sem 在rax里，现在移到 rdi 中
 	call rwsem_down_write_failed
 	restore_common_regs
 	ret
@@ -217,7 +217,6 @@ void up_write(struct rw_semaphore *sem) {
 | A over  | 0xFFFF0001  | 正数，成功     |
 | A over  | 0           | 正数，成功     |
 
-
 ## 通用部分
 
 ### spin lock
@@ -246,9 +245,6 @@ static inline void __raw_spin_unlock_irq(raw_spinlock_t *lock) {
 ```
 
 ### __rwsem_do_wake
-
-
-
 
 当现在可以运行的进程被阻塞时处理锁释放
 
@@ -342,7 +338,7 @@ undo_write:
 }
 ```
 
-## call_rwsem_wake
+### call_rwsem_wake
 
 ```asm
 ENTRY(call_rwsem_wake)
@@ -378,7 +374,20 @@ struct rw_semaphore *rwsem_wake(struct rw_semaphore *sem) {
 }
 ```
 
-## rwsem_down_failed_common
+### 常量参考
+
+| 名称                      | 表达值                                    | 最终值                 |
+|-------------------------|----------------------------------------|---------------------|
+| RWSEM_ACTIVE_MASK       | 0xffffffffL                            | 0xffffffffL         |
+| RWSEM_UNLOCKED_VALUE    | 0x00000000L                            | 0x00000000L         |
+| RWSEM_ACTIVE_BIAS       | 0x00000001L                            | 0x00000001L         |
+| RWSEM_WAITING_BIAS      | -RWSEM_ACTIVE_MASK-1                   | 0xffffffff00000000L |
+| RWSEM_ACTIVE_READ_BIAS  | RWSEM_ACTIVE_BIAS                      | 0x00000001L         |
+| RWSEM_ACTIVE_WRITE_BIAS | RWSEM_WAITING_BIAS + RWSEM_ACTIVE_BIAS | 0xffffffff00000001L |
+
+### rwsem_down_failed_common
+
+read 和 write 都会调用
 
 ```c
 static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphore *sem,
@@ -393,21 +402,26 @@ static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphor
 //    spin_lock_irq(&sem->wait_lock);
 //    raw_spin_lock_irq(&lock->rlock);
 //    _raw_spin_lock_irq(lock);
-    // 获取 wait_lock 自旋锁
+    // 获取 wait_lock 自旋锁，且关中断
     __raw_spin_lock_irq(lock);
     
 	waiter.task = tsk;
 	waiter.flags = flags;
-//	get_task_struct(tsk);
+    
     // 原子的将 usage + 1
+//	get_task_struct(tsk);
     atomic_inc(&(tsk)->usage);
 
 	if (list_empty(&sem->wait_list)) // 等待队列不为空
-        // adjustment = -0x00000001L
-        // -0x00000001L + (-0xffffffffL - 1)
-        // -0x00000001L - 0xffffffffL - 1
-        // - (0x00000001L + 0xffffffffL + 1)
-        // - 0x100000001L  
+        // RWSEM_WAITING_BIAS = 0xffffffff00000000L
+        // =========== read ==========
+        // adjustment = -RWSEM_ACTIVE_READ_BIAS = -0x00000001L = 0xffffffffffffffffL
+        // adjustment = 0xfffffffeffffffffL
+        // =========== read ==========
+        // =========== write ==========
+        // adjustment = -RWSEM_ACTIVE_WRITE_BIAS = -0xffffffff00000001L = 0xffffffffL
+        // adjustment = 0xffffffffffffffffL
+        // =========== write ==========
 		adjustment += RWSEM_WAITING_BIAS;
     // 将当前任务加到等待队列的队尾
 	list_add_tail(&waiter.list, &sem->wait_list);
@@ -419,12 +433,30 @@ static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphor
                 : "+r" (tmp), "+m" (sem->count)
                 :
                 : "memory");
+    // =========== read ==========
+    // tmp = sem->count 的旧值，会进入到这个方法，说明旧值现在是负数 < 0 
+    // adjustment = 0xfffffffeffffffffL
+    // 假设 tmp 是 -1，则 count = 0xfffffffefffffffeL
+    // =========== read ==========
+    // =========== write ==========
+    // tmp = sem->count 的旧值，会进入到这个方法，说明旧值现在不是0
+    // adjustment = 0xffffffffffffffffL
+    // 假设 tmp 是 1，则 count = 0L
+    // =========== write ==========
 	count = tmp + adjustment;
     
     // 如果没有活动锁，唤醒前面排队的进程。
     // 或者，如果我们从失败的 down_write() 调用，
     //      已经有线程在我们之前排队并且没有活动的写入者，那么锁必须是读拥有的；
     // 所以我们尝试唤醒任何排在我们前面的读锁。
+    
+    // RWSEM_WAITING_BIAS = 0xffffffff00000000L
+    // =========== read ==========
+    // 假设旧值是 -1，则 count = 0xfffffffefffffffeL
+    // =========== read ==========
+    // =========== write ==========
+    // 假设 tmp 是 1，则 count = 0L
+    // =========== write ==========
     if (count == RWSEM_WAITING_BIAS)
 		sem = __rwsem_do_wake(sem, RWSEM_WAKE_NO_ACTIVE);
 	else if (count > RWSEM_WAITING_BIAS &&
