@@ -10,6 +10,14 @@ struct rw_semaphore {
 };
 ```
 
+```c
+struct rwsem_waiter {
+	struct list_head list;
+	struct task_struct *task;
+	unsigned int flags;
+}
+```
+
 ## 初始化
 
 ```c
@@ -195,7 +203,6 @@ void up_write(struct rw_semaphore *sem) {
     asm volatile("# beginning __up_write\n\t"
                 // %1 = -RWSEM_ACTIVE_WRITE_BIAS，%2 = sem -> count
 		     LOCK_PREFIX "  xadd      %1,(%2)\n\t"
-		     /* subtracts 0xffff0001, returns the old value */
 		     "  jns        1f\n\t"      // 正数跳转到1
 		     "  call call_rwsem_wake\n" /* expects old value in %edx */
 		     "1:\n\t"
@@ -210,12 +217,12 @@ void up_write(struct rw_semaphore *sem) {
 
 假设两个 write 任务，因为 w 与 w 互斥
 
-| 任务序列    | count 值变化   | 结果        |
-|---------|-------------|-----------|
-| A write | 0xFFFF0001  | 旧值为0，成功   |
-| B write | 0x1FFFE0002 | 旧值不为0，失败  |
-| A over  | 0xFFFF0001  | 正数，成功     |
-| A over  | 0           | 正数，成功     |
+| 任务序列    | count 值变化           | 结果        |
+|---------|---------------------|-----------|
+| A write | 0xffffffff00000001L | 旧值为0，成功   |
+| B write | 0xfffffffe00000002L | 旧值不为0，失败  |
+| A over  | 0xffffffff00000001L | 正数，成功     |
+| A over  | 0                   | 正数，成功     |
 
 ## 通用部分
 
@@ -241,100 +248,6 @@ static inline void __raw_spin_unlock_irq(raw_spinlock_t *lock) {
     // 开中断
     arch_local_irq_enable();
 //	preempt_enable();
-}
-```
-
-### __rwsem_do_wake
-
-当现在可以运行的进程被阻塞时处理锁释放
-
-- 如果我们从 up_xxxx() 来到这里，那么：
-    - count (&0x0000ffff) 的“活动部分”达到 0（但可能已更改）
-    - count (&0xffff0000) 的“等待部分”是 -ve（并且仍然如此）
-- 必须有人在队列中
-- 自旋锁必须由调用者持有
-- 任务清零后，唤醒进程块从列表中丢弃
-- 仅当降级为假时才唤醒作家
-
-```c
-static struct rw_semaphore *__rwsem_do_wake(struct rw_semaphore *sem, int wake_type) {
-  struct rwsem_waiter *waiter;
-  struct task_struct *tsk;
-  struct list_head *next;
-  signed long oldcount, woken, loop, adjustment;
-
-  waiter = list_entry(sem->wait_list.next, struct rwsem_waiter, list);
-  if (!(waiter->flags & RWSEM_WAITING_FOR_WRITE))
-    goto readers_only;
-
-  if (wake_type == RWSEM_WAKE_READ_OWNED)
-    goto out;
-
-  adjustment = RWSEM_ACTIVE_WRITE_BIAS;
-  if (waiter->list.next == &sem->wait_list)
-    adjustment -= RWSEM_WAITING_BIAS;
-
-try_again_write:
-  oldcount = rwsem_atomic_update(adjustment, sem) - adjustment;
-  if (oldcount & RWSEM_ACTIVE_MASK)
-    /* Someone grabbed the sem already */
-    goto undo_write;
-
-  list_del(&waiter->list);
-  tsk = waiter->task;
-  smp_mb();
-  waiter->task = NULL;
-  wake_up_process(tsk);
-  put_task_struct(tsk);
-  goto out;
-
-readers_only:
-  if (wake_type == RWSEM_WAKE_ANY &&
-      rwsem_atomic_update(0, sem) < RWSEM_WAITING_BIAS)
-    /* Someone grabbed the sem for write already */
-    goto out;
-
-  woken = 0;
-  do {
-    woken++;
-
-    if (waiter->list.next == &sem->wait_list)
-      break;
-
-    waiter = list_entry(waiter->list.next, struct rwsem_waiter, list);
-
-  } while (waiter->flags & RWSEM_WAITING_FOR_READ);
-
-  adjustment = woken * RWSEM_ACTIVE_READ_BIAS;
-  if (waiter->flags & RWSEM_WAITING_FOR_READ)
-    /* hit end of list above */
-    adjustment -= RWSEM_WAITING_BIAS;
-
-  rwsem_atomic_add(adjustment, sem);
-
-  next = sem->wait_list.next;
-  for (loop = woken; loop > 0; loop--) {
-    waiter = list_entry(next, struct rwsem_waiter, list);
-    next = waiter->list.next;
-    tsk = waiter->task;
-    smp_mb();
-    waiter->task = NULL;
-    wake_up_process(tsk);
-    put_task_struct(tsk);
-  }
-
-  sem->wait_list.next = next;
-  next->prev = &sem->wait_list;
-
-out:
-  return sem;
-
-  /* undo the change to the active count, but check for a transition
-   * 1->0 */
-undo_write:
-  if (rwsem_atomic_update(-adjustment, sem) & RWSEM_ACTIVE_MASK)
-    goto out;
-  goto try_again_write;
 }
 ```
 
@@ -452,10 +365,10 @@ static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphor
     
     // RWSEM_WAITING_BIAS = 0xffffffff00000000L
     // =========== read ==========
-    // 假设旧值是 -1，则 count = 0xfffffffefffffffeL
+    // 则 count = x + 0xfffffffeffffffffL。如果要满足第一个条件，则 x = 1。
     // =========== read ==========
     // =========== write ==========
-    // 假设 tmp 是 1，则 count = 0L
+    // 则 count = x + 0xffffffffffffffffL。如果要满足第一个条件，则 x = -0xffffffff00000000L
     // =========== write ==========
     if (count == RWSEM_WAITING_BIAS)
 		sem = __rwsem_do_wake(sem, RWSEM_WAKE_NO_ACTIVE);
@@ -481,5 +394,141 @@ static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphor
 	tsk->state = TASK_RUNNING;
 
 	return sem;
+}
+```
+
+### __rwsem_do_wake
+
+当现在可以运行的进程被阻塞时处理锁释放
+
+- 如果我们从 up_xxxx() 来到这里，那么：
+    - count (&0x0000ffff) 的“活动部分”达到 0（但可能已更改）
+    - count (&0xffff0000) 的“等待部分”是 -ve（并且仍然如此）
+- 必须有人在队列中
+- 自旋锁必须由调用者持有
+- 任务清零后，唤醒进程块从列表中丢弃
+- 仅当降级为假时才唤醒作家
+
+```c
+static struct rw_semaphore *__rwsem_do_wake(struct rw_semaphore *sem, int wake_type) {
+    struct rwsem_waiter *waiter;
+    struct task_struct *tsk;
+    struct list_head *next;
+    signed long oldcount, woken, loop, adjustment;
+    // 获取当前等待队列的下一个等待者。list_entry 宏的意思是 sem->wait_list.next 只是指向了目标的 list_head，
+    // 还需要一些方法才能拿到对应的本体的指针（看一下 rwsem_waiter 的结构体就能理解）
+    waiter = list_entry(sem->wait_list.next, struct rwsem_waiter, list);
+    // 判断这个 waiter 是否等待非写锁，也就是读锁
+    if (!(waiter->flags & RWSEM_WAITING_FOR_WRITE))
+        goto readers_only;
+    // 走到这儿，说明 waiter 在等待写锁
+    if (wake_type == RWSEM_WAKE_READ_OWNED)
+        goto out;
+    // RWSEM_ACTIVE_WRITE_BIAS = 0xffffffff00000001L
+    adjustment = RWSEM_ACTIVE_WRITE_BIAS;
+    // 这么判断的意思是，waiter 是否是最后一个元素
+    if (waiter->list.next == &sem->wait_list)
+        // RWSEM_WAITING_BIAS = 0xffffffff00000000L
+        // adjustment = 1L
+        adjustment -= RWSEM_WAITING_BIAS;
+
+try_again_write:
+    // 迷之操作，多了一次 -adjustment，还不如重写一遍汇编
+    oldcount = rwsem_atomic_update(adjustment, sem) - adjustment;
+    if (oldcount & RWSEM_ACTIVE_MASK)
+        // RWSEM_ACTIVE_MASK = 0xffffffffL，说明不管是写还是读，有人正在占有锁
+        /* Someone grabbed the sem already */
+        goto undo_write;
+    // 没人占有锁，把这个等待写的 waiter 从队列移除
+    list_del(&waiter->list);
+    // 取出等待写的任务
+    tsk = waiter->task;
+    // 指令屏障，告诉汇编器别指令重排序，也告诉 cpu指令流水线 别乱序执行。
+//    smp_mb();
+    asm volatile("mfence":: :"memory");
+    waiter->task = NULL;
+    // 唤醒这个任务，让它开始执行
+    wake_up_process(tsk);
+    // 没搞懂在干嘛，但不影响阅读
+    put_task_struct(tsk);
+    goto out;
+
+readers_only:
+    //    如果我们从 up_xxxx() 来到这里，在我们获得自旋锁并唤醒等待者之前，
+    // 另一个线程可能已经到达 rwsem_down_failed_common()，使其现在处于活动状态。
+    // 如果我们最终无法唤醒读者，我们更愿意先检查这一点，以免在自旋锁上花费太多时间。
+    //    请注意，我们不需要更新 rwsem 计数：
+    // 任何尝试获取 rwsem 的写入器都将运行 rwsem_down_write_failed()，因为等待线程并阻止尝试获取自旋锁。
+    //    我们使用虚拟原子更新来专门获取缓存行，因为我们希望很快成功并运行最终的 rwsem 计数调整。 
+    if (wake_type == RWSEM_WAKE_ANY &&
+        //  RWSEM_WAITING_BIAS = 0xffffffff00000000L
+        rwsem_atomic_update(0, sem) < RWSEM_WAITING_BIAS)
+        /* Someone grabbed the sem for write already */
+        // 说明已经有人在写了，读锁需要等待
+        goto out;
+
+    // 向队列前面的读者授予无限数量的读锁。 
+    // 请注意，在唤醒任何进程之前，我们将计数的“活动部分”增加阅读器的数量。 
+    woken = 0;
+    do {
+        woken++;
+        // 是否是最后一个等待者
+        if (waiter->list.next == &sem->wait_list)
+            break;
+        // 取出下一个等待者
+        waiter = list_entry(waiter->list.next, struct rwsem_waiter, list);
+        // 只要后面都是读者，就继续循环。直到到头或者遇到写者
+    } while (waiter->flags & RWSEM_WAITING_FOR_READ); 
+
+    // RWSEM_ACTIVE_READ_BIAS = 0x00000001L
+    adjustment = woken * RWSEM_ACTIVE_READ_BIAS;
+    // 由于是 do-while，所以 waiter 很有可能是个写者
+    if (waiter->flags & RWSEM_WAITING_FOR_READ)
+        // RWSEM_WAITING_BIAS = 0xffffffff00000000L 如果是读者，则 adjustmen >= 0x100000001L
+        /* hit end of list above */
+        adjustment -= RWSEM_WAITING_BIAS;
+    // sem->count + adjustment
+    rwsem_atomic_add(adjustment, sem);
+    // 当前的第一位等待者
+    next = sem->wait_list.next;
+    for (loop = woken; loop > 0; loop--) {
+        waiter = list_entry(next, struct rwsem_waiter, list);
+        next = waiter->list.next;
+        tsk = waiter->task;
+        // 指令屏障
+        smp_mb();
+        waiter->task = NULL;
+        // 唤醒这些读者，因为读读不互斥
+        wake_up_process(tsk);
+        // 先不管这个
+        put_task_struct(tsk);
+    }
+    // 重置一下等待队列
+    sem->wait_list.next = next;
+    next->prev = &sem->wait_list;
+
+out:
+    return sem;
+
+  /* undo the change to the active count, but check for a transition
+   * 1->0 */
+undo_write:
+    // 根据上文，adjustment = 0xffffffff00000001L 或者 1
+    // 将写修改的信息还原
+    if (rwsem_atomic_update(-adjustment, sem) & RWSEM_ACTIVE_MASK)
+        goto out;
+    goto try_again_write;
+}
+```
+
+```c
+static inline long rwsem_atomic_update(long delta, struct rw_semaphore *sem){
+    long tmp = delta;
+
+    asm volatile(LOCK_PREFIX "xadd %0,%1"
+                : "+r" (tmp), "+m" (sem->count)
+                :
+                : "memory");
+    return tmp + delta;
 }
 ```
