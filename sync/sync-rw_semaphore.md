@@ -668,17 +668,26 @@ sem->count 被分为高32位和低32位。高位不为0，用于表示是否有�
 
 #### 写者W1 - 写者W2 - 读者owner
 
-| 变化时刻                         | count 值                | adjustment 值           | temp count 值           | 备注                                    |
-|------------------------------|------------------------|------------------------|------------------------|---------------------------------------|
-| 初始状态                         | 0xFFFF_FFFF_0000_0001L | 0x0000_0000_FFFF_FFFFL |                        | 写者W1获取了锁                              |
-| W2 原子操作+0xFFFFFFFF_00000001L | 0xFFFF_FFFE_0000_0002L | 0x0000_0000_FFFF_FFFFL |                        | 旧值不为0                                 |
-| W2 获取 wait_lock 后            | 0xFFFF_FFFE_0000_0002L | 0xFFFF_FFFF_FFFF_FFFFL |                        |                                       |
-| W2 加入等待队列后                   | 0xFFFF_FFFE_0000_0001L | 0xFFFF_FFFF_FFFF_FFFFL | 0xFFFF_FFFE_0000_0001L |                                       |
-| owner 原子操作+1                 | 0xFFFF_FFFE_0000_0002L | 0xFFFF_FFFF_FFFF_FFFFL |                        |                                       |
-| owner 获取 wait_lock 后         | 0xFFFF_FFFE_0000_0002L | 0xFFFF_FFFF_FFFF_FFFFL |                        |                                       |
-| owner 加入等待队列后                | 0xFFFF_FFFE_0000_0001L | 0xFFFF_FFFE_FFFF_FFFFL | 0xFFFF_FFFE_0000_0001L | owner 进入等待状态                          |
-| W1 释放锁                       | 0xFFFF_FFFF_0000_0000L |                        |                        | 由于 count 为负, 且旧值低32位-1后为0，继续执行w1的唤醒流程 |
-| W1 判定旧值                      | 0xFFFF_FFFF_0000_0000L |                        | 0xFFFF_FFFF_0000_0000L | 旧值逻辑与 0x00000000FFFFFFFFL 为0          |
-| W1 唤醒下一个写者                   | 0xFFFF_FFFF_0000_0000L |                        |                        |                                       |
-| W2 被唤醒                       | 0xFFFF_FFFF_0000_0000L |                        |                        |                                       |
-| W2 释放锁                       | 0xFFFF_FFFF_0000_0000L |                        |                        | 由于 count 为负, 且旧值低32位-1后为0，继续执行w2的唤醒流程 |
+| 变化时刻                         | count 值                  | adjustment 值           | temp count 值           | 备注                                        |
+|------------------------------|--------------------------|------------------------|------------------------|-------------------------------------------|
+| 初始状态                         | 0xFFFF_FFFF_0000_0001L   | 0x0000_0000_FFFF_FFFFL |                        | 写者W1获取了锁                                  |
+| W2 原子操作+0xFFFFFFFF_00000001L | 0xFFFF_FFFE_0000_0002L   | 0x0000_0000_FFFF_FFFFL |                        | 旧值不为0                                     |
+| W2 获取 wait_lock 后            | 0xFFFF_FFFE_0000_0002L   | 0xFFFF_FFFF_FFFF_FFFFL |                        | 等待队列为空                                    |
+| W2 加入等待队列后                   | 0xFFFF_FFFE_0000_0001L   | 0xFFFF_FFFF_FFFF_FFFFL | 0xFFFF_FFFE_0000_0001L |                                           |
+| owner 原子操作+1                 | 0xFFFF_FFFE_0000_0002L   | 0xFFFF_FFFF_FFFF_FFFFL |                        |                                           |
+| owner 获取 wait_lock 后         | 0xFFFF_FFFE_0000_0002L   | 0xFFFF_FFFF_FFFF_FFFFL |                        |                                           |
+| owner 加入等待队列后                | 0xFFFF_FFFE_0000_0001L   | 0xFFFF_FFFE_FFFF_FFFFL | 0xFFFF_FFFE_0000_0001L | owner 进入等待状态                              |
+| W1 释放锁                       | 0xFFFF_FFFF_0000_0000L   |                        | 0xFFFF_FFFE_0000_0001L | 由于 count 为负, 且旧值低32位-1后为0，继续执行w1的唤醒流程     |
+| W1 判定旧值                      | 0xFFFF_FFFF_0000_0000L   |                        | 0x0000_0000L           | 旧值是0，继续执行 w1 的唤醒流程                        |
+| W1 判定下一个等待者是写者               | 0xFFFF_FFFF_0000_0000L   | 0xFFFFFFFF00000001L    |                        |                                           |
+| W1 准备唤醒写者                    | 0xFFFF_FFFE_0000_0001L   | 0xFFFFFFFF00000001L    | 0xFFFF_FFFF_0000_0000L | temp count 与操作 0xFFFFFFFFL 为0，继续唤醒        |
+| W1 唤醒写者W2                    | 0xFFFF_FFFE_0000_0001L   |                        |                        |                                           |
+| W2 被唤醒                       | 0xFFFF_FFFE_0000_0001L   |                        |                        |                                           |
+| W2 释放锁                       | 0xFFFF_FFFF_0000_0000L   |                        | 0xFFFF_FFFE_0000_0001L |                                           |
+| W2 判定旧值                      | 0xFFFF_FFFF_0000_0000L   |                        | 0x0000_0000L           | 旧值是0，继续执行 w2 的唤醒流程                        |
+| W2 判定下一个等待者是读者               | 0xFFFF_FFFF_0000_0000L   |                        | 0xFFFF_FFFF_0000_0000L | 由于old count == 0xFFFFFFFF00000000L，所以继续唤醒 |
+| W2 计算唤醒读者数量                  | 0xFFFF_FFFF_0000_0000L   | 0x0000_0000_0000_0001L |                        |                                           |
+| W2 判断最后一个waiter是读者           | 0xFFFF_FFFF_0000_0000L   | 0x0000_0001_0000_0001L |                        |                                           |
+| W2 唤醒所有等待者                   | 0x0000_0000_0000_0001L   |                        |                        |                                           |
+| owner 被唤醒                    | 0x0000_0000_0000_0001L   |                        |                        |                                           |
+| owner 释放锁                    | 0x0000_0000_0000_0000L   |                        |                        |                                           |
