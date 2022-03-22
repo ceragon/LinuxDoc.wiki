@@ -378,7 +378,7 @@ static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphor
 //	get_task_struct(tsk);
     atomic_inc(&(tsk)->usage);
 
-	if (list_empty(&sem->wait_list)) // 等待队列不为空
+	if (list_empty(&sem->wait_list)) // 等待队列为空
         // RWSEM_WAITING_BIAS = 0xffffffff00000000L
         // =========== read ==========
         // adjustment = -RWSEM_ACTIVE_READ_BIAS = -0x00000001L = 0xffffffffffffffffL
@@ -400,12 +400,12 @@ static struct rw_semaphore __sched * rwsem_down_failed_common(struct rw_semaphor
                 :
                 : "memory");
     // =========== read ==========
-    // tmp = sem->count 的旧值，会进入到这个方法，说明旧值现在是负数 < 0 
+    // tmp = sem->count 的旧值。会进入到这个方法，说明旧值现在是负数 < 0 
     // adjustment = 0xfffffffeffffffffL
     // 假设 tmp 是 -1，则 count = 0xfffffffefffffffeL
     // =========== read ==========
     // =========== write ==========
-    // tmp = sem->count 的旧值，会进入到这个方法，说明旧值现在不是0
+    // tmp = sem->count 的旧值。会进入到这个方法，说明旧值现在不是0
     // adjustment = 0xffffffffffffffffL
     // 假设 tmp 是 1，则 count = 0L
     // =========== write ==========
@@ -550,6 +550,7 @@ readers_only:
         tsk = waiter->task;
         // 指令屏障
         smp_mb();
+        // 这就task只要为空，对方就能获得锁
         waiter->task = NULL;
         // 唤醒这些读者，因为读读不互斥
         wake_up_process(tsk);
@@ -567,9 +568,11 @@ out:
    * 1->0 */
 undo_write:
     // 根据上文，adjustment = 0xffffffff00000001L 或者 1
-    // 将写修改的信息还原
+    // RWSEM_ACTIVE_MASK = 0xffffffffL
+    // 将写修改的信息还原，如果此时还被人持有锁，就退出
     if (rwsem_atomic_update(-adjustment, sem) & RWSEM_ACTIVE_MASK)
         goto out;
+    // 说明锁被释放了，再次尝试写
     goto try_again_write;
 }
 ```
@@ -585,3 +588,12 @@ static inline long rwsem_atomic_update(long delta, struct rw_semaphore *sem){
     return tmp + delta;
 }
 ```
+
+```c
+static inline void rwsem_atomic_add(long delta, struct rw_semaphore *sem){
+	asm volatile(LOCK_PREFIX _ASM_ADD "%1,%0"
+		     : "+m" (sem->count)
+		     : "er" (delta));
+}
+```
+
