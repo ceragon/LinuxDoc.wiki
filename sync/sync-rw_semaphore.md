@@ -213,6 +213,59 @@ void up_write(struct rw_semaphore *sem) {
 }
 ```
 
+## write downgrade
+
+```c
+void downgrade_write(struct rw_semaphore *sem) {
+//	__downgrade_write(sem);
+    asm volatile("# beginning __downgrade_write\n\t"
+               LOCK_PREFIX _ASM_ADD "%2,(%1)\n\t"
+               /*
+                * transitions 0xZZZZ0001 -> 0xYYYY0001 (i386)
+                *     0xZZZZZZZZ00000001 -> 0xYYYYYYYY00000001 (x86_64)
+                */
+               "  jns       1f\n\t"
+               "  call call_rwsem_downgrade_wake\n"
+               "1:\n\t"
+               "# ending __downgrade_write\n"
+               : "+m" (sem->count)
+               : "a" (sem), "er" (-RWSEM_WAITING_BIAS)
+               : "memory", "cc");
+}
+```
+
+```asm
+ENTRY(call_rwsem_downgrade_wake)
+	CFI_STARTPROC
+	save_common_regs
+	pushq_cfi %rdx
+	CFI_REL_OFFSET rdx, 0
+	movq %rax,%rdi
+	call rwsem_downgrade_wake
+	popq_cfi %rdx
+	CFI_RESTORE rdx
+	restore_common_regs
+	ret
+	CFI_ENDPROC
+ENDPROC(call_rwsem_downgrade_wake)
+```
+
+```c
+struct rw_semaphore *rwsem_downgrade_wake(struct rw_semaphore *sem) {
+	unsigned long flags;
+
+	spin_lock_irqsave(&sem->wait_lock, flags);
+
+	/* do nothing if list empty */
+	if (!list_empty(&sem->wait_list))
+		sem = __rwsem_do_wake(sem, RWSEM_WAKE_READ_OWNED);
+
+	spin_unlock_irqrestore(&sem->wait_lock, flags);
+
+	return sem;
+}
+```
+
 ### 例子测试
 
 假设两个 write 任务，因为 w 与 w 互斥
