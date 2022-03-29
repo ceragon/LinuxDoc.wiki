@@ -78,6 +78,10 @@ long do_futex(u32 __user *uaddr, int op, u32 val, ktime_t *timeout,
 
 > 只有返回值为 0 的时候才是成功，所以只跟踪赋值为 0 的部分
 
+- val: uaddr 的值与该值相等才会进入等待队列
+- aba_time: 等待超时时间，0 表示不超时
+- bitset: 设置 futex 的标志位
+
 ```c
 static int futex_wait(u32 __user *uaddr, unsigned int flags, u32 val,
 		      ktime_t *abs_time, u32 bitset)
@@ -237,6 +241,11 @@ static int get_futex_value_locked(u32 *dest, u32 __user *from)
 ```
 
 ## wake
+
+与 wait 类似，该方法的主要目的就是唤醒等待者，所以不会判断当地是否满足唤醒条件。
+
+- nr_wake： 唤醒个数
+- bitset: 只唤醒特定的 futex
 
 ```c
 static int
