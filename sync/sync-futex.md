@@ -81,6 +81,7 @@ long do_futex(u32 __user *uaddr, int op, u32 val, ktime_t *timeout,
 - val: uaddr 的值与该值相等才会进入等待队列
 - aba_time: 等待超时时间，0 表示不超时
 - bitset: 设置 futex 的标志位
+- return: 0 表示获取到信号量， EAGAIN==11 表示重试(当前值与目标值不一致)。
 
 ```c
 static int futex_wait(u32 __user *uaddr, unsigned int flags, u32 val,
