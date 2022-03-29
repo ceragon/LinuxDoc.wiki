@@ -74,20 +74,28 @@ long do_futex(u32 __user *uaddr, int op, u32 val, ktime_t *timeout,
 
 ## wait
 
-只有返回值为 0 的时候才是成功，所以只跟踪赋值为 0 的部分
+请注意，该方法的主要目的是进入队列等待，直到被唤醒获得信号量。 所以 u32 val 这个参数是`进入队列等待的条件`，千万不要理解错了。而且通常情况下，这个 val = 0.
+
+> 只有返回值为 0 的时候才是成功，所以只跟踪赋值为 0 的部分
 
 ```c
 static int futex_wait(u32 __user *uaddr, unsigned int flags, u32 val,
 		      ktime_t *abs_time, u32 bitset)
 {
 retry:
+    // 判断 uaddr 的最新值是否等于 val
+    // - 相等：ret == 0，并对 uaddr 对应的 bucket 加锁
+    // - 不等：说明信号量满足要求，所以直接返回。
     ret = futex_wait_setup(uaddr, val, flags, &q, &hb);
+    // 如果返回值 > 0，大概率是 uaddr 对应的值 不是 val。
+    // 直白的说，就是如果 val ==0，那么就应该去等待,否则不需要等待(因为信号量不为0，用不着等待)。
     if (ret) 
 		goto out;
     // -----------------------
+    // 进入队列等待，直到被其他 task 通过 futex_wake 唤醒
     futex_wait_queue_me(hb, &q, to);
     ret = 0;
-    // 正常来说既然被唤醒了，应该就不在队列中了
+    // 正常来说既然被唤醒了，应该就不在队列中了。因为会被唤醒者移除队列
 	/* unqueue_me() drops q.key ref */
 	if (!unqueue_me(&q))
 		goto out;
@@ -114,7 +122,7 @@ static int unqueue_me(struct futex_q *q) {
 retry:
 	lock_ptr = q->lock_ptr;
 	barrier();
-    // lock_ptr == null 会使得 返回值为 0
+    // 在其他 task 调用了 wake 之后，会顺带把 lock_ptr 置为 null
 	if (lock_ptr != NULL) {
 		spin_lock(lock_ptr);
 		// q->lock_ptr 可以在读取它和 spin_lock() 之间改变，导致我们获取错误的锁。 这更正了竞态条件。
@@ -155,7 +163,7 @@ static void futex_wait_queue_me(struct futex_hash_bucket *hb, struct futex_q *q,
 	plist_add(&q->list, &hb->chain);
     // 赋值 task
 	q->task = current;
-    // 解锁 futex_hash_bucket
+    // 解锁 futex_hash_bucket，在 futex_wait_setup 执行了 spin_lock
 	spin_unlock(&hb->lock);
     
     if (likely(!plist_node_empty(&q->list))) {
@@ -170,29 +178,38 @@ static void futex_wait_queue_me(struct futex_hash_bucket *hb, struct futex_q *q,
 
 ### futex_wait_setup
 
+- 设置 futex_q 并找到 hash_bucket。
+- 获取 futex 值并将其与期望值进行比较。 在内部处理原子故障。
+- 返回并保持 hb 锁定和成功时的 q.key 引用，并在失败时解锁且没有 q.key 引用。
+- return 0 - uaddr contains val and hb has been locked
+
 ```c
 static int futex_wait_setup(u32 __user *uaddr, u32 val, unsigned int flags,
 			   struct futex_q *q, struct futex_hash_bucket **hb)
 {
 retry:
+    // 获取锁对应的 key
 	ret = get_futex_key(uaddr, flags & FLAGS_SHARED, &q->key);
 	if (unlikely(ret != 0))
 		return ret;
 retry_private:
+    // 对 futex 加锁
 	*hb = queue_lock(q);
+    // uval 是 uaddr 的最新值
 	ret = get_futex_value_locked(&uval, uaddr);
-	if (ret) {
-		queue_unlock(q, *hb);
-		ret = get_user(uval, uaddr);
-		if (ret)
-			goto out;
-		if (!(flags & FLAGS_SHARED))
-			goto retry_private;
-		put_futex_key(&q->key);
-		goto retry;
-	}
-
+//	if (ret) {
+//		queue_unlock(q, *hb);
+//		ret = get_user(uval, uaddr);
+//		if (ret)
+//			goto out;
+//		if (!(flags & FLAGS_SHARED))
+//			goto retry_private;
+//		put_futex_key(&q->key);
+//		goto retry;
+//	}
+    // 最新值与期望值不一致
 	if (uval != val) {
+        // futex 解锁
 		queue_unlock(q, *hb);
 		ret = -EWOULDBLOCK;
 	}
@@ -201,6 +218,21 @@ out:
 	if (ret)
 		put_futex_key(&q->key);
 	return ret;    
+}
+```
+
+```c
+static int get_futex_value_locked(u32 *dest, u32 __user *from)
+{
+	int ret;
+
+	pagefault_disable();
+    // 原子地把 from 地址的值拷贝到 dest 地址中，且限定长度为 32 位
+	ret = __copy_from_user_inatomic(dest, from, sizeof(u32));
+    // ret == 0 表示操作成功
+	pagefault_enable();
+
+	return ret ? -EFAULT : 0;
 }
 ```
 
@@ -215,14 +247,17 @@ futex_wake(u32 __user *uaddr, unsigned int flags, int nr_wake, u32 bitset)
 	struct plist_head *head;
 	union futex_key key = FUTEX_KEY_INIT;
     int ret;
+    // 主要作用是根据 uaddr 找到对应的 bucket 的 key
     ret = get_futex_key(uaddr, flags & FLAGS_SHARED, &key);
 	if (unlikely(ret != 0))
 		goto out;
     // 获取对应的 bucket
 	hb = hash_futex(&key);
+    // 对该 bucket 上自旋锁
 	spin_lock(&hb->lock);
     head = &hb->chain;
     plist_for_each_entry_safe(this, next, head, list) {
+        // 校验key 是否匹配，避免唤醒错误的等待者
 		if (match_futex (&this->key, &key)) {
 			if (this->pi_state || this->rt_waiter) {
 				ret = -EINVAL;
@@ -230,14 +265,17 @@ futex_wake(u32 __user *uaddr, unsigned int flags, int nr_wake, u32 bitset)
 			}
 
 			/* Check if one of the bits is set in both bitsets */
+            // 唤醒的过滤条件，只有满足要求的 task 才会被唤醒
 			if (!(this->bitset & bitset))
 				continue;
-
+            // 唤醒这个等待中的 task
 			wake_futex(this);
+            // nr_wake 是本次唤醒的 task 个数
 			if (++ret >= nr_wake)
 				break;
 		}
 	}
+    // 解锁
     spin_unlock(&hb->lock);
 	put_futex_key(&key);
 out:
@@ -259,5 +297,33 @@ static void wake_futex(struct futex_q *q)
     // 唤醒等待者
 	wake_up_state(p, TASK_NORMAL);
 	put_task_struct(p);
+}
+```
+
+## 通用接口
+
+### queue lock&unlock
+
+```c
+static inline struct futex_hash_bucket *queue_lock(struct futex_q *q)
+	__acquires(&hb->lock)
+{
+	struct futex_hash_bucket *hb;
+    // 获取对应的 bucket
+	hb = hash_futex(&q->key);
+    // 当前 futex 中的锁是 bucket 对应的锁
+	q->lock_ptr = &hb->lock;
+    // 自旋上锁
+	spin_lock(&hb->lock);
+	return hb;
+}
+```
+
+```c
+static inline void
+queue_unlock(struct futex_q *q, struct futex_hash_bucket *hb)
+	__releases(&hb->lock)
+{
+	spin_unlock(&hb->lock);
 }
 ```
