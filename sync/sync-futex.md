@@ -93,7 +93,7 @@ retry:
     // - 不等：说明信号量满足要求，所以直接返回。
     ret = futex_wait_setup(uaddr, val, flags, &q, &hb);
     // 如果返回值 > 0，大概率是 uaddr 对应的值 不是 val。
-    // 直白的说，就是如果 val ==0，那么就应该去等待,否则不需要等待(因为信号量不为0，用不着等待)。
+    // 直白的说，就是如果 uaddr == val，那么就应该去等待,否则不需要等待
     if (ret) 
 		goto out;
     // -----------------------
@@ -139,7 +139,6 @@ retry:
 			goto retry;
 		}
 		__unqueue_futex(q);
-		BUG_ON(q->pi_state);
 		spin_unlock(lock_ptr);
 		ret = 1;
 	}
