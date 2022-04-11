@@ -33,6 +33,85 @@ typedef struct __pthread_internal_list
 } __pthread_list_t;
 ```
 
+```c
+typedef union
+{
+    char __size[__SIZEOF_PTHREAD_MUTEXATTR_T];
+    int __align;
+} pthread_mutexattr_t;
+```
+
+```c
+struct pthread_mutexattr
+{
+    int mutexkind;
+};
+```
+
+## init
+
+```c
+
+static const struct pthread_mutexattr default_mutexattr =
+{
+    .mutexkind = PTHREAD_MUTEX_NORMAL
+};
+
+// mutex 初始化后通过 mutex 指针返回锁对象，mutexattr 用于配置 mutex 的属性
+int __pthread_mutex_init (pthread_mutex_t *mutex, const pthread_mutexattr_t *mutexattr) {
+    const struct pthread_mutexattr *imutexattr;
+    // 如果没有传入 mutexattr 参数，使用默认参数。默认是 PTHREAD_MUTEX_NORMAL 类型
+    imutexattr = ((const struct pthread_mutexattr *) mutexattr ?: &default_mutexattr);
+    // 把 mutex 的所有值就变为 0 值
+    memset (mutex, '\0', __SIZEOF_PTHREAD_MUTEX_T);
+    //  PTHREAD_MUTEXATTR_FLAG_BITS = 1111_0000_1111_1111_1111_0000_0000_0000
+    // ~PTHREAD_MUTEXATTR_FLAG_BITS = 0000_1111_0000_0000_0000_1111_1111_1111
+    // PTHREAD_MUTEX_NORMAL 对应的类型是 0
+    int mutex_kind = imutexattr->mutexkind & ~PTHREAD_MUTEXATTR_FLAG_BITS;
+    // PTHREAD_MUTEXATTR_FLAG_ROBUST = 0100_0000_0000_0000_0000_0000_0000_0000
+    if ((imutexattr->mutexkind & PTHREAD_MUTEXATTR_FLAG_ROBUST) != 0) {
+        // PTHREAD_MUTEX_ROBUST_NORMAL_NP = 1_0000
+        mutex_kind |= PTHREAD_MUTEX_ROBUST_NORMAL_NP;
+    }
+    // 和上面很类似，都是在处理 mutex_kind 应该是什么值
+//    switch (imutexattr->mutexkind & PTHREAD_MUTEXATTR_PROTOCOL_MASK) {
+//        case PTHREAD_PRIO_INHERIT << PTHREAD_MUTEXATTR_PROTOCOL_SHIFT:
+//            mutex_kind |= PTHREAD_MUTEX_PRIO_INHERIT_NP;
+//            break;
+//
+//        case PTHREAD_PRIO_PROTECT << PTHREAD_MUTEXATTR_PROTOCOL_SHIFT:
+//            mutex_kind |= PTHREAD_MUTEX_PRIO_PROTECT_NP;
+//
+//            int ceiling = (imutexattr->mutexkind
+//                           & PTHREAD_MUTEXATTR_PRIO_CEILING_MASK)
+//                    >> PTHREAD_MUTEXATTR_PRIO_CEILING_SHIFT;
+//            if (!ceiling) {
+//                if (atomic_load_relaxed (&__sched_fifo_min_prio) == -1)
+//                    __init_sched_fifo_prio();
+//                if (ceiling < atomic_load_relaxed (&__sched_fifo_min_prio))
+//                    ceiling = atomic_load_relaxed (&__sched_fifo_min_prio);
+//            }
+//            mutex->__data.__lock = ceiling << PTHREAD_MUTEX_PRIO_CEILING_SHIFT;
+//            break;
+//        default:
+//            break;
+//    }
+//    if ((imutexattr->mutexkind & (PTHREAD_MUTEXATTR_FLAG_PSHARED
+//                                  | PTHREAD_MUTEXATTR_FLAG_ROBUST)) != 0)
+//        mutex_kind |= PTHREAD_MUTEX_PSHARED_BIT;
+    // 修改 mutex 对应的 __kind 值
+    atomic_store_relaxed (&(mutex->__data.__kind), mutex_kind);
+    /* Default values: mutex not used yet.  */
+    // mutex->__count = 0;	already done by memset
+    // mutex->__owner = 0;	already done by memset
+    // mutex->__nusers = 0;	already done by memset
+    // mutex->__spins = 0;	already done by memset
+    // mutex->__next = NULL;	already done by memset
+    // 宏对应的是空实现
+//    LIBC_PROBE (mutex_init, 1, mutex);
+}
+```
+
 ## lock
 
 ```c
