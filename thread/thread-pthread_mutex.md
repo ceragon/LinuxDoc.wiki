@@ -270,6 +270,126 @@ __lll_lock_elision(int *futex, short *adapt_count, EXTRAARG int private) {
 }
 ```
 
+### __pthread_mutex_lock_full
+
+```c
+//TODO:
+```
+
+## unlock
+
+```c
+int
+__pthread_mutex_unlock(pthread_mutex_t *mutex) {
+    return __pthread_mutex_unlock_usercnt(mutex, 1);
+}
+
+int
+attribute_hidden
+__pthread_mutex_unlock_usercnt(pthread_mutex_t *mutex, int decr) {
+//  int type = PTHREAD_MUTEX_TYPE_ELISION (mutex);
+    // PTHREAD_MUTEX_ELISION_NP = 256。 127 | 256 = 0b1_0111_1111。右起第8位是是否线程私有位
+    int type = atomic_load_relaxed &(mutex->__data.__kind)	& (127 | PTHREAD_MUTEX_ELISION_NP);
+    if (__builtin_expect(type
+                         & ~(PTHREAD_MUTEX_KIND_MASK_NP
+                             | PTHREAD_MUTEX_ELISION_FLAGS_NP), 0))
+        return __pthread_mutex_unlock_full(mutex, decr);
+    
+    // PTHREAD_MUTEX_TIMED_NP = 0，期望 type == 0
+    if (__builtin_expect(type, PTHREAD_MUTEX_TIMED_NP)
+        == PTHREAD_MUTEX_TIMED_NP) {
+        // 字面意思是，锁的类型是带超时的锁
+    normal:
+        // 解锁的方式的就是将 __owner 置为 0
+        mutex->__data.__owner = 0;
+        if (decr) {
+            // 如果 decr 是非0值，就 -1
+            --mutex->__data.__nusers;
+        }
+        /* Unlock.  */
+        lll_unlock (mutex->__data.__lock, PTHREAD_MUTEX_PSHARED(mutex));
+//        LIBC_PROBE (mutex_release, 1, mutex);
+        return 0;
+    } else if (__glibc_likely (type == PTHREAD_MUTEX_TIMED_ELISION_NP)) {
+        // 由于类型是锁消除，而加锁的时候也没设置 __data.__owner，所以这里也用不着设置
+        return lll_unlock_elision (mutex->__data.__lock, mutex->__data.__elision,
+                                   PTHREAD_MUTEX_PSHARED(mutex));
+    } else if (__builtin_expect(PTHREAD_MUTEX_TYPE (mutex) == PTHREAD_MUTEX_RECURSIVE_NP, 1)) {
+        // 支持锁重入    
+        if (mutex->__data.__owner != THREAD_GETMEM (THREAD_SELF, tid))
+            // 不是当前线程上的锁
+            return EPERM;
+        if (--mutex->__data.__count != 0)
+            // 锁的重入次数 -1，如果 -1 后的值 > 0，说明锁还没释放完全
+            return 0;
+        // 锁释放完全了，执行锁的正常解锁
+        goto normal;
+    } else if (__builtin_expect(PTHREAD_MUTEX_TYPE (mutex)
+                                == PTHREAD_MUTEX_ADAPTIVE_NP, 1))
+        // 自旋锁
+        // 自旋锁与普通锁没太大差别，所以解锁方式一样
+        goto normal;
+    else {
+        if (mutex->__data.__owner != THREAD_GETMEM (THREAD_SELF, tid)
+            || !lll_islocked (mutex->__data.__lock))
+            // 如果不是自己持有锁，或者当前没有加锁，就返回异常
+            return EPERM;
+        // 可以正常解锁
+        goto normal;
+    }
+}
+```
+
+### lll_unlock
+
+```c
+void
+lll_unlock(int* lock, int private) {
+    __lll_unlock (&(lock), private);
+}
+
+void
+__lll_unlock (int* futex, int private) {
+    int *__futex = (futex);
+    int __private = (private);
+    // 原子替换 __futex 的值为 0
+    int __oldval = atomic_exchange_rel (__futex, 0);
+    // 如果旧值 > 1，说明有人在等待。理由是 lock 的时候 wait 方法会将 __futex 置为 2
+    if (__glibc_unlikely (__oldval > 1)) {
+        // 既然有人等待，就去唤醒
+        lll_futex_wake (__futex, 1, __private);
+    }
+}
+```
+
+### lll_unlock_elision
+
+```c
+void
+lll_unlock_elision(int *lock, short *adapt_count, int private) {
+    __lll_unlock_elision (&(futex), private)
+}
+
+int
+__lll_unlock_elision(int *lock, int private) {
+    // 不考虑 lock 为0 的情况。直接调用上面的 lll_unlock 方法
+    lll_unlock (*lock, private);
+    return 0;
+}
+
+
+```
+
+### lll_
+
+```c
+bool
+lll_islocked(int futex) {
+    // LLL_LOCK_INITIALIZER == 0
+    // futex 不是0 就是在加锁
+    return futex != LLL_LOCK_INITIALIZER
+}
+```
 ## 通用方法
 
 ### __lll_lock_wait
