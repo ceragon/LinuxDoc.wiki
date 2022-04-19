@@ -7,6 +7,7 @@ struct upid {
     /* Try to keep pid_chain in the same cacheline as nr for find_vpid */
     int nr;
     struct pid_namespace *ns;
+    // 
     struct hlist_node pid_chain;
 };
 ```
@@ -132,5 +133,25 @@ struct task_struct *pid_task(struct pid *pid, enum pid_type type)
 			result = hlist_entry(first, struct task_struct, pids[(type)].node);
 	}
 	return result;
+}
+```
+
+## 根据 pid 值和命名空间，查找 pid 实例
+
+```c
+struct pid *find_pid_ns(int nr, struct pid_namespace *ns) {
+    struct hlist_node *elem;
+    struct upid *pnr;
+
+//    hlist_for_each_entry_rcu(pnr, elem,
+//                             &pid_hash[pid_hashfn(nr, ns)], pid_chain)
+    for (elem = hlist_first_rcu(head); elem 
+            && elem -> next && pnr = hlist_entry(elem, upid, pid_chain);
+            elem = hlist_next_rcu(elem)) {
+        if (pnr->nr == nr && pnr->ns == ns)
+            return container_of(pnr, struct pid, numbers[ns->level]);    
+    }
+
+    return NULL;
 }
 ```
