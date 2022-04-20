@@ -139,19 +139,42 @@ struct task_struct *pid_task(struct pid *pid, enum pid_type type)
 ## 根据 pid 值和命名空间，查找 pid 实例
 
 ```c
+// 一个全局的 upid 散列表，存了所有进程的 upid。
+// 由于 upid 与 pid 是 1:1，所以通过 upid 可以反查出对应的 pid
+static struct hlist_head *pid_hash;
 struct pid *find_pid_ns(int nr, struct pid_namespace *ns) {
     struct hlist_node *elem;
     struct upid *pnr;
 
 //    hlist_for_each_entry_rcu(pnr, elem,
 //                             &pid_hash[pid_hashfn(nr, ns)], pid_chain)
-    for (elem = hlist_first_rcu(head); elem 
-            && elem -> next && pnr = hlist_entry(elem, upid, pid_chain);
-            elem = hlist_next_rcu(elem)) {
+    hlist_head *head = &pid_hash[pid_hashfn(nr, ns)];
+    // elem = head -> first
+    for (elem = hlist_first_rcu(head); 
+            (elem // elem 存在
+            && elem -> next  // elem 的 next 存在
+            && pnr = hlist_entry(elem, upid, pid_chain)); // elem 的类型是 hlist_node，其实就是 upid -> pid_chain
+            elem = hlist_next_rcu(elem) // elem = elem -> next
+                    ) {
+        // pnr 是遍历到的 upid。比较 pid 值是否相等，比较 ns 是否相等。
         if (pnr->nr == nr && pnr->ns == ns)
+            // 虽然得到了目标的 upid。但是 pid 结构体中的 numbers 里存了多个 upid
+            // upid == numbers[ns->level]，通过 container_of 就会反查到 pid 结构体的地址
             return container_of(pnr, struct pid, numbers[ns->level]);    
     }
 
     return NULL;
+}
+```
+
+## 根据 pid 值和命名空间，查找 task_struct 实例
+
+其实是对于上面方法的包装，先根据 pid 值和 ns 获取对应的 pid 实例。
+再通过 pid 实例和 pid 的类型获取对应的 task。
+
+```c
+struct task_struct *find_task_by_pid_ns(pid_t nr, struct pid_namespace *ns) {
+	rcu_lockdep_assert(rcu_read_lock_held());
+	return pid_task(find_pid_ns(nr, ns), PIDTYPE_PID);
 }
 ```
