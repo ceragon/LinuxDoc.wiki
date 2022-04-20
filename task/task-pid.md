@@ -167,6 +167,16 @@ struct pid *find_pid_ns(int nr, struct pid_namespace *ns) {
 }
 ```
 
+### 根据 pid 值获取当前 ns 的 pid
+
+```c
+struct pid *find_vpid(int nr) {
+    // 获取当前命名空间的 pid
+	return find_pid_ns(nr, current->nsproxy->pid_ns);
+}
+```
+
+
 ## 根据 pid 值和命名空间，查找 task_struct 实例
 
 其实是对于上面方法的包装，先根据 pid 值和 ns 获取对应的 pid 实例。
@@ -176,5 +186,86 @@ struct pid *find_pid_ns(int nr, struct pid_namespace *ns) {
 struct task_struct *find_task_by_pid_ns(pid_t nr, struct pid_namespace *ns) {
 	rcu_lockdep_assert(rcu_read_lock_held());
 	return pid_task(find_pid_ns(nr, ns), PIDTYPE_PID);
+}
+```
+
+## 分配一个 pid
+
+### 结构体
+
+```c
+struct pidmap {
+    atomic_t nr_free;
+    void *page;
+};
+```
+
+```c
+struct pid_namespace {
+	struct pidmap pidmap[PIDMAP_ENTRIES];
+	int last_pid;
+};
+```
+
+```c
+static int alloc_pidmap(struct pid_namespace *pid_ns) {
+    int i, offset, max_scan, pid, last = pid_ns->last_pid;
+    struct pidmap *map;
+    // last 当前命名空间最近分配的一个 pid。先尝试判断 pid + 1 是否可用
+    pid = last + 1;
+    if (pid >= pid_max)
+        // RESERVED_PIDS = 300
+        pid = RESERVED_PIDS;
+    // BITS_PER_PAGE_MASK = 0b0111_1111_1111_1111。十进制是 32767
+    offset = pid & BITS_PER_PAGE_MASK;
+    // BITS_PER_PAGE 的十进制是 32768，十六进制是 0x8FFF
+    // 因为 pidmap 是个数组，所以每 32768 个 id 是一组
+    map = &pid_ns->pidmap[pid / BITS_PER_PAGE];
+    /*
+     * If last_pid points into the middle of the map->page we
+     * want to scan this bitmap block twice, the second time
+     * we start with offset == 0 (or RESERVED_PIDS).
+     */
+    max_scan = DIV_ROUND_UP(pid_max, BITS_PER_PAGE) - !offset;
+    for (i = 0; i <= max_scan; ++i) {
+        if (unlikely(!map->page)) {
+            void *page = kzalloc(PAGE_SIZE, GFP_KERNEL);
+            /*
+             * Free the page if someone raced with us
+             * installing it:
+             */
+            spin_lock_irq(&pidmap_lock);
+            if (!map->page) {
+                map->page = page;
+                page = NULL;
+            }
+            spin_unlock_irq(&pidmap_lock);
+            kfree(page);
+            if (unlikely(!map->page))
+                break;
+        }
+        if (likely(atomic_read(&map->nr_free))) {
+            do {
+                if (!test_and_set_bit(offset, map->page)) {
+                    atomic_dec(&map->nr_free);
+                    set_last_pid(pid_ns, last, pid);
+                    return pid;
+                }
+                offset = find_next_offset(map, offset);
+                pid = mk_pid(pid_ns, map, offset);
+            } while (offset < BITS_PER_PAGE && pid < pid_max);
+        }
+        if (map < &pid_ns->pidmap[(pid_max - 1) / BITS_PER_PAGE]) {
+            ++map;
+            offset = 0;
+        } else {
+            map = &pid_ns->pidmap[0];
+            offset = RESERVED_PIDS;
+            if (unlikely(last == offset))
+                break;
+        }
+        pid = mk_pid(pid_ns, map, offset);
+    }
+    return -1;
 }
 ```
