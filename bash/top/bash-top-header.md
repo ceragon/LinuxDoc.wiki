@@ -31,6 +31,7 @@ top - 10:49:30
 ### 代码
 
 ```c
+static char buf[256];
 char *sprint_uptime(int human_readable) {
     struct tm *realtime;
     time_t realseconds;
@@ -50,7 +51,7 @@ char *sprint_uptime(int human_readable) {
 ### 内容
 
 ```text
-up 4 days,
+up 4 days, 13:08,
 ```
 
 ### 代码
@@ -60,12 +61,22 @@ char *sprint_uptime(int human_readable) {
     int updays;
     double uptime_secs, idle_secs;
     uptime(&uptime_secs, &idle_secs);
-    // 
+    // 将秒转换为天
     updays = (int) uptime_secs / (60*60*24);
+    // 追加字符串 up
     strcat (buf, "up ");
     pos += 3;
     if (updays)
-      pos += sprintf(buf + pos, "%d day%s, ", updays, (updays != 1) ? "s" : "");
+        // 打印启动后的天数
+        pos += sprintf(buf + pos, "%d day%s, ", updays, (updays != 1) ? "s" : "");
+    // 分钟
+    upminutes = (int) uptime_secs / 60;
+    // 小时
+    uphours = upminutes / 60;
+    uphours = uphours % 24;
+    upminutes = upminutes % 60;
+    // 打印启动后的小时和分钟
+    pos += sprintf(buf + pos, "%2d:%02d, ", uphours, upminutes);
 }
 ```
 
@@ -111,4 +122,45 @@ void FILE_TO_BUF(){
     }
     buf[local_n] = '\0';
 }
+```
+
+## 在线用户数
+
+### 内容
+
+```text
+1 user,
+```
+
+### 代码
+
+```c
+struct utmp {
+    short int ut_type;		/* Type of login.  */
+    pid_t ut_pid;			/* Process ID of login process.  */
+    char ut_user[UT_NAMESIZE]   /* Username.  */
+};
+#define USER_PROCESS	7	/* Normal process.  */
+#define ut_name		ut_user
+char *sprint_uptime(int human_readable) {
+    struct utmp *utmpstruct;
+    numuser = 0;
+    // 重置文件的读入流
+    setutent();
+    // Read next entry from a utmp-like file.
+    // ========== getutent() 调用 glibc 的库
+    while ((utmpstruct = getutent())) {
+        // 类型是 7，且用户名不为空
+      if ((utmpstruct->ut_type == USER_PROCESS) &&
+         (utmpstruct->ut_name[0] != '\0'))
+          // 用户数 +1
+        numuser++;
+    }
+    // 结束文件读入
+    endutent();
+    // 打印在线用户数
+    pos += sprintf(buf + pos, "%2d user%s, ", numuser, numuser == 1 ? "" : "s");
+}
+
+
 ```
