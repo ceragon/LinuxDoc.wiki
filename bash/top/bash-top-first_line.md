@@ -1,4 +1,4 @@
-# top header
+# top first line
 
 ## 完整日志
 
@@ -163,4 +163,58 @@ char *sprint_uptime(int human_readable) {
 }
 
 
+```
+
+## load average 系统平均负载
+
+### 内容
+
+```text
+load average: 0.10, 0.28, 0.20
+```
+
+### 代码
+
+```c
+static double av[3];
+char *sprint_uptime(int human_readable) {
+    loadavg(&av[0], &av[1], &av[2]);
+    pos += sprintf(buf + pos, " load average: %.2f, %.2f, %.2f",
+		   av[0], av[1], av[2]);
+}
+```
+
+```text
+$ cat /proc/loadavg 
+0.15 0.19 0.19 1/622 11603
+```
+
+```c
+void loadavg(double *restrict av1, double *restrict av5, double *restrict av15) {
+    double avg_1=0, avg_5=0, avg_15=0;
+    FILE_TO_BUF(LOADAVG_FILE,loadavg_fd);
+    if (sscanf(buf, "%lf %lf %lf", &avg_1, &avg_5, &avg_15) < 3) {
+        return;
+    }
+    SET_IF_DESIRED(av1,  avg_1);
+    SET_IF_DESIRED(av5,  avg_5);
+    SET_IF_DESIRED(av15, avg_15);
+}
+```
+
+```c
+void FILE_TO_BUF(){
+    static int local_n;
+    // 由于 /proc/loadavg 是个文件，所以要像文件一样操作
+    if (uptime_fd == -1 && (uptime_fd = open("/proc/loadavg", 00)) == -1) {
+        return;
+    }
+    // 重置读索引
+    lseek(uptime_fd, 0L, 0);
+    // 读取信息到 buf 中
+    if ((local_n = read(uptime_fd, buf, sizeof buf - 1)) < 0) {
+        return;
+    }
+    buf[local_n] = '\0';
+}
 ```
