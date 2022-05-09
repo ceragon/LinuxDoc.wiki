@@ -111,6 +111,7 @@ static int window_show (WIN_t *q, int wmax) {
 ```
 
 ```c
+static float        Frame_etscale;
 static const char *task_show (const WIN_t *q, const int idx) {
     static char rbuf[ROWMINSIZ];
     char *rp;
@@ -168,13 +169,15 @@ static const char *task_show (const WIN_t *q, const int idx) {
             case EU_TM2:
             case EU_TME:
             {  
-                // 两个时间合起来 utime 和 stime
+                // 显示占用 CPU 的总时长
                 TIC_t t = p->utime + p->stime;
                 if (CHKw(q, Show_CTIMES)) t += (p->cutime + p->cstime);
+                // 将时间显示成，小时:分钟.秒的形式
                 cp = scale_tics(t, W, Jn);
             }
                 break;    
             case EU_CMD:
+                // 就是显示 p->cmd 的值
                 makeVAR(forest_display(q, p));
                 break;
         }
@@ -191,6 +194,25 @@ static inline const char *forest_display (const WIN_t *q, const proc_t *p) {
 ```
 
 ## 进程信息赋值
+
+赋值分成了多个部分，包括 status、stat、statm
+
+### 整体
+
+```c
+static proc_t* simple_readproc(PROCTAB *restrict const PT, proc_t *restrict const p) {
+    if (likely(file2str(path, "status", &ub) != -1)){
+        status2proc(ub.buf, p, 1);
+    }
+    if (flags & PROC_FILLUSR){
+        memcpy(p->euser, pwcache_get_user(p->euid), sizeof p->euser);
+    }
+}
+```
+
+### status 赋值
+
+内容示例
 
 ```text
 $ cat 9/status
@@ -235,16 +257,9 @@ voluntary_ctxt_switches:        40116
 nonvoluntary_ctxt_switches:     0
 ```
 
-```c
-static proc_t* simple_readproc(PROCTAB *restrict const PT, proc_t *restrict const p) {
-    if (likely(file2str(path, "status", &ub) != -1)){
-        status2proc(ub.buf, p, 1);
-    }
-    if (flags & PROC_FILLUSR){
-        memcpy(p->euser, pwcache_get_user(p->euid), sizeof p->euser);
-    }
-}
+代码处理
 
+```c
 static void status2proc(char *S, proc_t *restrict P, int is_proc){
     long Pid = 0;
     for(;;){
@@ -264,6 +279,8 @@ static void status2proc(char *S, proc_t *restrict P, int is_proc){
 }
 ```
 
+### statm 赋值
+
 ```c
 $ cat statm 
 369999 29154 8446 6582 0 313423 0
@@ -277,10 +294,144 @@ static void statm2proc(const char* s, proc_t *restrict P) {
 }
 ```
 
+### stat 赋值
+
+```text
+$ cat stat
+139852 (ld-linux-x86-64) S 139837 139710 139710 0 -1 1077936128 1127692 22574 227 0 45001 1235 26 24 20 0 89 0 47134877 12416512000 1186077 18446744073709551615 139807025864704 139807026005620 140735476211296 0 0 0 0 4097 16796878 0 0 0 17 6 0 0 0 0 0 139807026046240 139807026053112 93825015668736 140735476219468 140735476225946 140735476225946 140735476228060 0
+```
+
 ```c
+static void stat2proc(const char* S, proc_t *restrict P) {
+    size_t num;
+    char* tmp;
+    S = strchr(S, '(');
+    S++;
+    tmp = strrchr(S, ')');
+    num = tmp - S;
+    // 给 cmd 赋值
+    memcpy(P->cmd, S, num);
+    S = tmp + 2;                 // skip ") "
+    sscanf(S,
+       "%c "
+       "%d %d %d %d %d "
+       "%lu %lu %lu %lu %lu "
+       "%llu %llu %llu %llu "  /* utime stime cutime cstime */
+       "%ld %ld "
+       "%d "
+       "%ld "
+       "%llu "  /* start_time */
+       "%lu "
+       "%ld "
+       "%lu %"KLF"u %"KLF"u %"KLF"u %"KLF"u %"KLF"u "
+       "%*s %*s %*s %*s " /* discard, no RT signals & Linux 2.1 used hex */
+       "%"KLF"u %*u %*u "
+       "%d %d "
+       "%lu %lu",
+       &P->state,
+       &P->ppid, &P->pgrp, &P->session, &P->tty, &P->tpgid,
+       &P->flags, &P->min_flt, &P->cmin_flt, &P->maj_flt, &P->cmaj_flt,
+       // 进程自己的 utime 和 stime，最后相加得到 pcpu
+       &P->utime, &P->stime, &P->cutime, &P->cstime,
+       // 优先级赋值， nice 值赋值
+       &P->priority, &P->nice,
+       &P->nlwp,
+       &P->alarm,
+       &P->start_time,
+       &P->vsize,
+       &P->rss,
+       &P->rss_rlim, &P->start_code, &P->end_code, &P->start_stack, &P->kstk_esp, &P->kstk_eip,
+/*     P->signal, P->blocked, P->sigignore, P->sigcatch,   */ /* can't use */
+       &P->wchan, /* &P->nswap, &P->cnswap, */  /* nswap and cnswap dead for 2.4.xx and up */
+/* -- Linux 2.0.35 ends here -- */
+       &P->exit_signal, &P->processor,  /* 2.2.1 ends with "exit_signal" */
+/* -- Linux 2.2.8 to 2.5.17 end here -- */
+       &P->rtprio, &P->sched  /* both added to 2.5.18 */
+    );
+}
+```
+
+## 关键值总结
+
+### VIRT
+
+statm 中的第一个值
+
+### RES
+
+statm 中的第二个值
+
+### SHR
+
+statm 中的第三个值
+
+### %CPU
+
+(utime + stime)/
+
+```c
+// 历史记录结构体
+typedef struct HST_t {
+   TIC_t tics;                  // last frame's tics count
+   unsigned long maj, min;      // last frame's maj/min_flt counts
+   int pid;                     // record 'key'
+   int lnk;                     // next on hash chain
+} HST_t;
+```
+
+```c
+static float        Frame_etscale; 
+extern unsigned long long Hertz;   /* clock tick frequency */
+// 通过 /proc/stat 可以获取该值
+extern long smp_num_cpus;          /* number of CPUs */
 static void procs_hlp (proc_t *this) {
+    // 无符号的 long
     TIC_t tics;
-    
+    HST_t *h;
+    if (!this) {
+        static double uptime_sav;
+        double uptime_cur;
+        float et;
+        // 获取操作系统的运行持续时间
+        uptime(&uptime_cur, NULL);
+        // 距离上次计算的时间差值
+        et = uptime_cur - uptime_sav;
+        // 
+        Frame_etscale = 100.0f / ((float)Hertz * (float)et * (Rc.mode_irixps ? 1 : smp_num_cpus));
+    }
+    // utime: 用户时间，stime：系统时间
+    PHist_new[Frame_maxtask].tics = tics = (this->utime + this->stime);
+    if ((h = hstget(this->tid))) {
+        // 如果有历史数据，则减去历史值。这样就能得到某一段时间的CPU占用
+        tics -= h->tics;
+    }
     this->pcpu = tics;
+}
+```
+
+```c
+static const char *task_show (const WIN_t *q, const int idx) {
+    float u = (float)p->pcpu;    
+    u *= Frame_etscale;
+    cp = scale_pcnt(u, W, Jn);
+}
+```
+
+### %MEM
+
+```c
+static const char *task_show (const WIN_t *q, const int idx) {
+    // kb_main_total 是总的物理内存
+    // resident 是物理内存占用
+    cp = scale_pcnt((float)pages2K(p->resident) * 100 / kb_main_total, W, Jn);
+}
+```
+
+### TIME+
+
+```c
+static const char *task_show (const WIN_t *q, const int idx) {
+    TIC_t t = p->utime + p->stime;
+    cp = scale_tics(t, W, Jn);
 }
 ```
