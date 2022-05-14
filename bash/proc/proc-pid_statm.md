@@ -65,6 +65,94 @@ static inline unsigned long get_mm_counter(struct mm_struct *mm, int member) {
 
 ### total_vm
 
+#### 栈空间的增长
+
+```c
+static int acct_stack_growth(struct vm_area_struct *vma, unsigned long size,
+        unsigned long grow) {
+    struct mm_struct *mm = vma->vm_mm;
+    mm->total_vm += grow;
+}
+```
+
+#### 分配匿名空间
+
+```c
+unsigned long do_brk(unsigned long addr, unsigned long len) {
+    struct mm_struct * mm = current->mm;
+    mm->total_vm += len >> PAGE_SHIFT;
+}
+```
+
+#### ELF文件 映射
+
+```c
+static unsigned long elf_map(struct file *filep, unsigned long addr,
+		struct elf_phdr *eppnt, int prot, int type,
+		unsigned long total_size) {
+    unsigned long off = eppnt->p_offset - ELF_PAGEOFFSET(eppnt->p_vaddr);
+    addr = ELF_PAGESTART(addr);
+    size = ELF_PAGEALIGN(size);
+    if (total_size) {
+        map_addr = do_mmap(filep, addr, total_size, prot, type, off);
+    }
+    return(map_addr);
+}
+```
+
+```c
+static inline unsigned long do_mmap(struct file *file, unsigned long addr,
+        unsigned long len, unsigned long prot,
+        unsigned long flag, unsigned long offset) {
+    unsigned long ret = -EINVAL;
+    ret = do_mmap_pgoff(file, addr, len, prot, flag, offset >> PAGE_SHIFT);
+    return ret;
+}
+```
+
+```c
+unsigned long do_mmap_pgoff(struct file *file, unsigned long addr,
+			unsigned long len, unsigned long prot,
+			unsigned long flags, unsigned long pgoff) {
+    unsigned int vm_flags;
+    vm_flags = calc_vm_prot_bits(prot) | calc_vm_flag_bits(flags) |
+			mm->def_flags | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
+    return mmap_region(file, addr, len, flags, vm_flags, pgoff);
+}
+```
+
+```c
+unsigned long mmap_region(struct file *file, unsigned long addr,
+			  unsigned long len, unsigned long flags,
+			  unsigned int vm_flags, unsigned long pgoff) {
+    mm->total_vm += len >> PAGE_SHIFT;
+}
+```
+
+### shared_vm
+
+```c
+void vm_stat_account(struct mm_struct *mm, unsigned long flags,
+						struct file *file, long pages) {
+    if (file) {
+        mm->shared_vm += pages;
+    }
+}
+```
+
+```c
+unsigned long mmap_region(struct file *file, unsigned long addr,
+			  unsigned long len, unsigned long flags,
+			  unsigned int vm_flags, unsigned long pgoff) {
+    struct mm_struct *mm = current->mm;
+//    mm->total_vm += len >> PAGE_SHIFT;
+    // 调用增加 shared_vm 的逻辑
+    vm_stat_account(mm, vm_flags, file, len >> PAGE_SHIFT);
+}
+```
+
+### rss_stat
+
 ```c
 
 ```
