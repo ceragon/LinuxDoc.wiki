@@ -258,7 +258,7 @@ static inline int pte_file(pte_t pte) {
 }
 ```
 
-### text和data 段的空间
+### text 段的空间
 
 ```c
 static int load_elf_binary(struct linux_binprm *bprm, struct pt_regs *regs) {
@@ -267,24 +267,16 @@ static int load_elf_binary(struct linux_binprm *bprm, struct pt_regs *regs) {
     elf_phdata = kmalloc(size, GFP_KERNEL);
     start_code = ~0UL;
 	end_code = 0;
-	start_data = 0;
-	end_data = 0;
     for(i = 0, elf_ppnt = elf_phdata; i < loc->elf_ex.e_phnum; i++, elf_ppnt++) {
         unsigned long k, vaddr;
         k = elf_ppnt->p_vaddr;
         if (k < start_code)
 			start_code = k;
-		if (start_data < k)
-			start_data = k;
         if ((elf_ppnt->p_flags & PF_X) && end_code < k)
 			end_code = k;
-        if (end_data < k)
-			end_data = k;
     }
     
     current->mm->end_code = end_code;
 	current->mm->start_code = start_code;
-	current->mm->start_data = start_data;
-	current->mm->end_data = end_data;
 }
 ```
