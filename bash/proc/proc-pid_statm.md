@@ -131,9 +131,12 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 
 ### shared_vm
 
+共享虚拟内存
+
 ```c
 void vm_stat_account(struct mm_struct *mm, unsigned long flags,
 						struct file *file, long pages) {
+    // 所有的文件映射均视为共享内存
     if (file) {
         mm->shared_vm += pages;
     }
@@ -153,6 +156,135 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 
 ### rss_stat
 
-```c
+物理内存的统计，由于系统采用了懒加载的模式，所以只有虚拟地址对应的物理地址发生缺页异常的时候才会真正被用到。所以大部分物理内存的使用增加，都发生在缺页异常的时候。
 
+#### do_anonymous_page
+
+```c
+static int do_anonymous_page(struct mm_struct *mm, struct vm_area_struct *vma,
+		unsigned long address, pte_t *page_table, pmd_t *pmd,
+		unsigned int flags) {
+    
+    inc_mm_counter_fast(mm, MM_ANONPAGES);
+}
+```
+
+#### do_nonlinear_fault
+
+```c
+static int do_nonlinear_fault(struct mm_struct *mm, struct vm_area_struct *vma,
+		unsigned long address, pte_t *page_table, pmd_t *pmd,
+		unsigned int flags, pte_t orig_pte) {
+    pgoff_t pgoff;
+    flags |= FAULT_FLAG_NONLINEAR;
+    pgoff = pte_to_pgoff(orig_pte);
+    return __do_fault(mm, vma, address, pmd, pgoff, flags, orig_pte);
+}
+```
+
+#### __do_fault
+
+```c
+static int __do_fault(struct mm_struct *mm, struct vm_area_struct *vma,
+		unsigned long address, pmd_t *pmd,
+		pgoff_t pgoff, unsigned int flags, pte_t orig_pte) {
+    pte_t *page_table;
+    spinlock_t *ptl;
+    int anon = 0;
+    page_table = pte_offset_map_lock(mm, pmd, address, &ptl);
+    if (flags & FAULT_FLAG_WRITE) {
+        if (!(vma->vm_flags & VM_SHARED)) {
+            anon = 1;
+        }
+    }
+    if (pte_same(*page_table, orig_pte)) {
+        if (anon) {
+            inc_mm_counter_fast(mm, MM_ANONPAGES);
+        } else {
+            inc_mm_counter_fast(mm, MM_FILEPAGES);
+        }
+    }
+}
+```
+
+#### do_linear_fault
+
+```c
+static int do_linear_fault(struct mm_struct *mm, struct vm_area_struct *vma,
+		unsigned long address, pte_t *page_table, pmd_t *pmd,
+		unsigned int flags, pte_t orig_pte) {
+    pgoff_t pgoff = (((address & PAGE_MASK)
+			- vma->vm_start) >> PAGE_SHIFT) + vma->vm_pgoff;
+    return __do_fault(mm, vma, address, pmd, pgoff, flags, orig_pte);
+}
+```
+
+#### handle_pte_fault
+
+```c
+int handle_pte_fault(struct mm_struct *mm,
+		     struct vm_area_struct *vma, unsigned long address,
+		     pte_t *pte, pmd_t *pmd, unsigned int flags) {
+    pte_t entry;
+    entry = *pte;
+    if (!pte_present(entry)) {
+        if (pte_none(entry)) {
+            if (vma->vm_ops) {
+				if (likely(vma->vm_ops->fault))
+					return do_linear_fault(mm, vma, address,
+						pte, pmd, flags, entry);
+			}
+			return do_anonymous_page(mm, vma, address,
+						 pte, pmd, flags);
+        }
+        if (pte_file(entry))
+			return do_nonlinear_fault(mm, vma, address,
+					pte, pmd, flags, entry);
+		return do_swap_page(mm, vma, address,
+					pte, pmd, flags, entry);
+    }
+}
+
+static inline int pte_present(pte_t a) {
+	return pte_flags(a) & (_PAGE_PRESENT | _PAGE_PROTNONE);
+}
+
+static inline int pte_none(pte_t pte) {
+	return !pte.pte;
+}
+
+static inline int pte_file(pte_t pte) {
+	return pte_flags(pte) & _PAGE_FILE;
+}
+```
+
+### text和data 段的空间
+
+```c
+static int load_elf_binary(struct linux_binprm *bprm, struct pt_regs *regs) {
+    struct elf_phdr *elf_ppnt, *elf_phdata;
+    unsigned long start_code, end_code, start_data, end_data;
+    elf_phdata = kmalloc(size, GFP_KERNEL);
+    start_code = ~0UL;
+	end_code = 0;
+	start_data = 0;
+	end_data = 0;
+    for(i = 0, elf_ppnt = elf_phdata; i < loc->elf_ex.e_phnum; i++, elf_ppnt++) {
+        unsigned long k, vaddr;
+        k = elf_ppnt->p_vaddr;
+        if (k < start_code)
+			start_code = k;
+		if (start_data < k)
+			start_data = k;
+        if ((elf_ppnt->p_flags & PF_X) && end_code < k)
+			end_code = k;
+        if (end_data < k)
+			end_data = k;
+    }
+    
+    current->mm->end_code = end_code;
+	current->mm->start_code = start_code;
+	current->mm->start_data = start_data;
+	current->mm->end_data = end_data;
+}
 ```
