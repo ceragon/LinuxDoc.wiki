@@ -191,11 +191,17 @@ void read_diskstats_stat_work(int curr, char *diskstats) {
 			   &dc_ios, &dc_merges, &dc_sec, &dc_ticks,
 			   &fl_ios, &fl_ticks);
         if (i >= 14) {
+            // 第 4个参数
             sdev.rd_ios     = rd_ios;
+            // 第 8个参数
             sdev.wr_ios     = wr_ios;
+            // 第 15个参数
             sdev.dc_ios     = dc_ios;
+            // 第 6个参数
             sdev.rd_sectors = rd_sec_or_wr_ios;
+            // 第 10个参数
             sdev.wr_sectors = wr_sec;
+            // 第 17个参数
             sdev.dc_sectors = dc_sec;
         }
         d = add_list_device(&dev_list, dev_name, 0, major, minor);
