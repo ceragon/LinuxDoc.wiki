@@ -60,6 +60,9 @@ int flags = 0;
 struct io_device *dev_list = NULL;
 void write_stats(int curr, struct tm *rectime, int skip) {
     int h, hl = 0, hh = 0, fctr = 1, tab = 4, next = FALSE;
+    unsigned long long itv;
+    /* Calculate time interval in 1/100th of a second */
+	itv = get_interval(uptime_cs[!curr], uptime_cs[curr]);
     if (DISPLAY_DISK(flags)) {
         struct io_stats *ioi, *ioj, iozero;
         for (h = hl; h <= hh; h++) {
@@ -74,6 +77,8 @@ void write_stats(int curr, struct tm *rectime, int skip) {
                 if (!skip) {
                     if (DISPLAY_EXTENDED(flags)) {
                     } else {
+                        // itv 是时间差值
+                        // fctr 默认值是1
                         write_basic_stat(itv, fctr, d, ioi, ioj, tab, dev_name);
                     }
                 }
@@ -105,6 +110,7 @@ void write_plain_basic_stat(unsigned long long itv, int fctr,
 			    char *devname, unsigned long long rd_sec,
 			    unsigned long long wr_sec, unsigned long long dc_sec) {
     double rsectors, wsectors, dsectors;
+    // ((ioi - ioj) / itv) * 100
     rsectors = S_VALUE(ioj->rd_sectors, ioi->rd_sectors, itv);
 	wsectors = S_VALUE(ioj->wr_sectors, ioi->wr_sectors, itv);
 	dsectors = S_VALUE(ioj->dc_sectors, ioi->dc_sectors, itv);
@@ -211,3 +217,11 @@ void read_diskstats_stat_work(int curr, char *diskstats) {
     }
 }
 ```
+
+### 参数解释
+
+- tps : 单位时间 IO 的请求数
+- read/s: 单位时间内平均每秒 读 IO 的数量
+- wrtn/s: 单位时间平均每秒 写 IO 的数量
+- read: 单位时间内 读 IO的数据量，单位KB
+- wrtn: 单位时间内 读 IO的数据量, 单位KB
